@@ -1460,6 +1460,17 @@ impl Bank {
         )
     }
 
+    /// Sonic: reanchoring changes the L1 account parent, not the ER height timeline.
+    pub fn new_reanchored_ephemeral(l1_parent: Arc<Bank>, previous_er: &Bank, slot: Slot) -> Self {
+        let mut bank =
+            Self::new_from_parent_ephemeral_isolated(l1_parent, SlotLeader::default(), slot);
+        bank.block_height = previous_er
+            .block_height()
+            .checked_add(1)
+            .expect("ER block height addition overflowed");
+        bank
+    }
+
     pub fn new_from_parent_with_options(
         parent: Arc<Bank>,
         leader: SlotLeader,
