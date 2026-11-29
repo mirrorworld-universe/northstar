@@ -3103,6 +3103,13 @@ impl AccountsDb {
             .report("external_purge_slots_stats", Some(1000));
     }
 
+    /// Sonic: called from the final drop of an ER bank. Its cache was never an
+    /// AccountsDb root. No scans can still hold this bank, so don't mark its ID
+    /// removed or send it to the L1 accounts background service.
+    pub fn purge_dropped_ephemeral_bank(&self, bank_id: BankId) {
+        self.purge_slots(std::iter::once(bank_id));
+    }
+
     pub fn remove_unrooted_slots(&self, remove_slots: &[(Slot, BankId)]) {
         assert!(
             remove_slots.iter().all(|(_, bank_id)| {
