@@ -1,9 +1,11 @@
 // Sonic: Native discovery and delivery without a VRF credential or local prover.
+// Checkpoint mode serves requests from the accepted ER lineage; direct-L1 mode serves L1
+// Coordinator requests through this validator's own L1 RPC without any settlement wait.
 use {
     anyhow::{Context, Result, ensure},
     northstar::vrf_commitment::VrfCommitmentSource,
     northstar_vrf_relay::{
-        remote_prover::{CommitmentSource, RelaySettings},
+        remote_prover::{CommitmentSource, RelayMode, RelaySettings},
         service::Worker,
     },
     solana_rpc::er_history::ErHistoryObserver,
@@ -70,8 +72,43 @@ impl ErHistoryObserver for WakeObserver {
     }
 }
 
-fn validate_endpoint(config: &RelaySettings, listen: SocketAddr) -> Result<()> {
+/// `(JSON-RPC, PubSub)` addresses served by this validator for its L1 bank forks.
+pub(super) type L1RpcAddrs = Option<(SocketAddr, SocketAddr)>;
+
+fn loopback_endpoint(url: &str, scheme: &str) -> Result<SocketAddr> {
+    let text = url
+        .strip_prefix(scheme)
+        .context("relay endpoint scheme differs")?;
+    let endpoint: SocketAddr = text.trim_end_matches('/').parse()?;
+    ensure!(
+        endpoint.ip().is_loopback(),
+        "relay endpoint must be a literal loopback address"
+    );
+    Ok(endpoint)
+}
+
+fn validate_endpoint(config: &RelaySettings, listen: SocketAddr, l1_rpc: L1RpcAddrs) -> Result<()> {
     config.validate()?;
+    if config.mode == RelayMode::L1 {
+        // Requests and callbacks live on L1: read and submit through this node's own L1 RPC.
+        let (rpc, pubsub) =
+            l1_rpc.context("direct-L1 relay requires this validator's own L1 RPC and PubSub")?;
+        let worker = config.worker_settings();
+        ensure!(
+            loopback_endpoint(&worker.rpc_url, "http://")?.port() == rpc.port()
+                && loopback_endpoint(
+                    worker
+                        .ws_url
+                        .as_deref()
+                        .context("direct-L1 relay requires PubSub")?,
+                    "ws://"
+                )?
+                .port()
+                    == pubsub.port(),
+            "direct-L1 relay endpoints differ from this validator's L1 RPC"
+        );
+        return Ok(());
+    }
     let text = config
         .worker_settings()
         .rpc_url
@@ -91,12 +128,16 @@ pub(super) struct Bootstrap {
     receiver: crossbeam_channel::Receiver<()>,
 }
 impl Bootstrap {
-    pub(super) fn load(path: Option<&Path>, listen: SocketAddr) -> Result<Option<Self>> {
+    pub(super) fn load(
+        path: Option<&Path>,
+        listen: SocketAddr,
+        l1_rpc: L1RpcAddrs,
+    ) -> Result<Option<Self>> {
         let Some(path) = path else {
             return Ok(None);
         };
         let config = RelaySettings::load(path)?;
-        validate_endpoint(&config, listen)?;
+        validate_endpoint(&config, listen, l1_rpc)?;
         let (wake, receiver) = crossbeam_channel::bounded(1);
         Ok(Some(Self {
             config,
@@ -113,6 +154,14 @@ impl Bootstrap {
         portal: solana_pubkey::Pubkey,
         exit: Arc<AtomicBool>,
     ) -> Result<Option<Service>> {
+        // A direct-L1 relay has no ER lineage to wait for.
+        if pending
+            .as_ref()
+            .is_some_and(|boot| boot.config.mode == RelayMode::L1)
+        {
+            let boot = pending.take().context("relay bootstrap missing")?;
+            return boot.spawn(exit, Worker::open_l1_relay).map(Some);
+        }
         let Some(source) = source else {
             return Ok(None);
         };
@@ -150,6 +199,17 @@ impl Bootstrap {
             source,
             coordinator: worker.coordinator,
         });
+        self.spawn(exit, move |config| {
+            Worker::open_relay(config, source.clone() as Arc<dyn CommitmentSource>)
+        })
+    }
+
+    fn spawn(
+        self,
+        exit: Arc<AtomicBool>,
+        open: impl Fn(RelaySettings) -> Result<Worker> + Send + 'static,
+    ) -> Result<Service> {
+        let direct_l1 = self.config.mode == RelayMode::L1;
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = stop.clone();
         let wake = self.wake.clone();
@@ -166,7 +226,7 @@ impl Bootstrap {
                             thread_stop.load(Ordering::Relaxed) || exit.load(Ordering::Relaxed)
                         })
                     } else {
-                        Worker::open_relay(config.clone(), source.clone()).map(|opened| {
+                        open(config.clone()).map(|opened| {
                             worker = Some(opened);
                         })
                     };
@@ -199,6 +259,7 @@ impl Bootstrap {
         Ok(Service {
             stop,
             wake,
+            direct_l1,
             join: Some(join),
         })
     }
@@ -246,13 +307,16 @@ fn publish_status(config: &RelaySettings, worker: Option<&Worker>, phase: &str) 
         .and_then(|value| value["simulation_rejected_requests"].as_array())
         .cloned()
         .unwrap_or_default();
-    let bytes = serde_json::to_vec(
-        &serde_json::json!({"version":1,"phase":phase,"proof_mode":"remote-only", "simulation_rejected_requests":rejected,
-        "session":settings.er_session.map(|key|key.to_string()),"session_context":settings.er_session_context,
-        "fulfiller":settings.fulfiller.to_string(),"coordinator":settings.coordinator.to_string(),
-        "signer_policy_sha256":config.signer.policy_sha256,
-        "records":records.map_or(0,Vec::len),"confirmed":records.map_or(0,|records|records.iter().filter(|record|record["status"]=="confirmed").count())}),
-    )?;
+    let mut status = serde_json::json!({"version":1,"phase":phase,"proof_mode":"remote-only", "simulation_rejected_requests":rejected,
+    "session":settings.er_session.map(|key|key.to_string()),"session_context":settings.er_session_context,
+    "fulfiller":settings.fulfiller.to_string(),"coordinator":settings.coordinator.to_string(),
+    "signer_policy_sha256":config.signer.policy_sha256,
+    "records":records.map_or(0,Vec::len),"confirmed":records.map_or(0,|records|records.iter().filter(|record|record["status"]=="confirmed").count())});
+    // Checkpoint status keeps its exact field set for existing telemetry readers.
+    if config.mode == RelayMode::L1 {
+        status["relay_mode"] = "l1".into();
+    }
+    let bytes = serde_json::to_vec(&status)?;
     let mut temporary = tempfile::NamedTempFile::new_in(directory)?;
     temporary.write_all(&bytes)?;
     temporary.as_file().sync_all()?;
@@ -264,7 +328,18 @@ fn publish_status(config: &RelaySettings, worker: Option<&Worker>, phase: &str) 
 pub(super) struct Service {
     stop: Arc<AtomicBool>,
     wake: crossbeam_channel::Sender<()>,
+    direct_l1: bool,
     join: Option<JoinHandle<()>>,
+}
+
+impl Service {
+    /// A new L1 bank can carry new L1 requests or receipts; wake a direct-L1 relay at once
+    /// instead of waiting for its poll interval. The channel is bounded, so wakes coalesce.
+    pub(super) fn notify_l1_bank(&self) {
+        if self.direct_l1 {
+            let _ = self.wake.try_send(());
+        }
+    }
 }
 impl Service {
     pub(super) fn notify(&self) {
@@ -323,12 +398,65 @@ mod tests {
     #[test]
     fn guard_native_relay_requires_its_own_loopback_er_endpoint() {
         let good = config();
-        validate_endpoint(&good, "0.0.0.0:18910".parse().unwrap()).unwrap();
-        assert!(validate_endpoint(&good, "0.0.0.0:18911".parse().unwrap()).is_err());
+        validate_endpoint(&good, "0.0.0.0:18910".parse().unwrap(), None).unwrap();
+        assert!(validate_endpoint(&good, "0.0.0.0:18911".parse().unwrap(), None).is_err());
         let mut value = serde_json::to_value(good).unwrap();
         value["worker"]["rpc_url"] = json!("https://other.example.invalid");
         let other: RelaySettings = serde_json::from_value(value).unwrap();
-        assert!(validate_endpoint(&other, "0.0.0.0:18910".parse().unwrap()).is_err());
+        assert!(validate_endpoint(&other, "0.0.0.0:18910".parse().unwrap(), None).is_err());
+    }
+
+    fn l1_config(rpc_port: u16, ws_port: u16) -> RelaySettings {
+        let mut value = serde_json::to_value(config()).unwrap();
+        let worker = value["worker"].as_object_mut().unwrap();
+        for field in ["er_session", "er_session_context", "l1_rpc_url"] {
+            worker.remove(field);
+        }
+        worker.insert("er_session".into(), json!(null));
+        worker.insert("l1_rpc_url".into(), json!(null));
+        worker.insert(
+            "rpc_url".into(),
+            json!(format!("http://127.0.0.1:{rpc_port}")),
+        );
+        worker.insert("ws_url".into(), json!(format!("ws://127.0.0.1:{ws_port}")));
+        value["mode"] = json!("l1");
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn guard_direct_l1_relay_uses_only_this_validators_own_l1_rpc() {
+        let own = Some((
+            "0.0.0.0:8899".parse().unwrap(),
+            "0.0.0.0:8900".parse().unwrap(),
+        ));
+        let er_listen = "0.0.0.0:18910".parse().unwrap();
+        validate_endpoint(&l1_config(8899, 8900), er_listen, own).unwrap();
+        // No L1 RPC service, another node's ports, or the ER port are all rejected.
+        assert!(validate_endpoint(&l1_config(8899, 8900), er_listen, None).is_err());
+        assert!(validate_endpoint(&l1_config(8898, 8900), er_listen, own).is_err());
+        assert!(validate_endpoint(&l1_config(8899, 8901), er_listen, own).is_err());
+        assert!(validate_endpoint(&l1_config(18910, 8900), er_listen, own).is_err());
+        // A checkpoint configuration still cannot adopt L1 discovery endpoints.
+        let mut crossed = serde_json::to_value(l1_config(8899, 8900)).unwrap();
+        crossed.as_object_mut().unwrap().remove("mode");
+        let crossed: RelaySettings = serde_json::from_value(crossed).unwrap();
+        assert!(validate_endpoint(&crossed, er_listen, own).is_err());
+    }
+
+    #[test]
+    fn guard_only_a_direct_l1_relay_is_woken_by_l1_banks() {
+        for direct_l1 in [false, true] {
+            let (wake, receiver) = crossbeam_channel::bounded(1);
+            let service = Service {
+                stop: Arc::new(AtomicBool::new(false)),
+                wake,
+                direct_l1,
+                join: None,
+            };
+            service.notify_l1_bank();
+            service.notify_l1_bank();
+            assert_eq!(receiver.len(), usize::from(direct_l1));
+        }
     }
 
     #[test]
@@ -337,6 +465,7 @@ mod tests {
         let service = Service {
             stop: Arc::new(AtomicBool::new(false)),
             wake,
+            direct_l1: false,
             join: None,
         };
         service.notify();

@@ -104,6 +104,8 @@ pub struct Record {
     pub output_hex: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub signing_receipt: Option<crate::remote_prover::SigningReceipt>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub l1_signing_receipt: Option<crate::request_signer::L1SignResponse>,
     pub attempts: u32,
     pub status: Status,
     pub attempt: Attempt,

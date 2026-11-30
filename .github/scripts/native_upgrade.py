@@ -212,7 +212,7 @@ class NativeUpgrade:
                 "unrecorded native relay configuration requires explicit review")
         if previous_relay_config is not None:
             require(previous_relay_config == str(binary.parent.parent / "vrf-relay.json"), "retained relay path differs")
-            paths.extend([Path(previous_relay_config), relay.JOURNAL])
+            paths.extend([Path(previous_relay_config), relay.journal(self.previous_relay)])
         observed = self.inspect(paths)
         if previous_relay_config is not None:
             info = observed[previous_relay_config]
@@ -337,7 +337,7 @@ class NativeUpgrade:
             if binding["config"]:
                 retained.update([binding["config"], str(Path(binding["config"]).parent / ARTIFACTS["geyser_events"])])
             if binding.get("relay_config"):
-                retained.update([binding["relay_config"], str(relay.JOURNAL)])
+                retained.update([binding["relay_config"], str(relay.journal(self.previous_relay))])
             retained = sorted(retained)
             self.plan = {"version": 1, "kind": "native-upgrade", "source_revision": self.args.revision, "stage": str(self.stage),
                          "event_source": self.event_source,

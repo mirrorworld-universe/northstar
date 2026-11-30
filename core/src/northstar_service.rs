@@ -628,6 +628,7 @@ impl NorthStarService {
             exit,
             er_geyser_config_files,
             None,
+            None,
         )
     }
 
@@ -641,6 +642,8 @@ impl NorthStarService {
         exit: Arc<AtomicBool>,
         er_geyser_config_files: &[std::path::PathBuf],
         vrf_relay_config: Option<&std::path::Path>,
+        // Sonic: (JSON-RPC, PubSub) of this validator's L1 banks, for a direct-L1 relay.
+        l1_rpc_addrs: Option<(SocketAddr, SocketAddr)>,
     ) -> Self {
         #[cfg(not(feature = "vrf-relay"))]
         assert!(
@@ -648,8 +651,11 @@ impl NorthStarService {
             "VRF relay configuration requires the vrf-relay build feature"
         );
         #[cfg(feature = "vrf-relay")]
-        let relay_boot = vrf_relay::Bootstrap::load(vrf_relay_config, config.listen_addr)
-            .expect("VRF relay configuration rejected");
+        let relay_boot =
+            vrf_relay::Bootstrap::load(vrf_relay_config, config.listen_addr, l1_rpc_addrs)
+                .expect("VRF relay configuration rejected");
+        #[cfg(not(feature = "vrf-relay"))]
+        let _ = l1_rpc_addrs;
         let er_observer = geyser::ErGeyserObserver::load(er_geyser_config_files)
             .expect("failed to load ER Geyser plugins");
         #[cfg(feature = "vrf-relay")]
@@ -942,6 +948,11 @@ impl NorthStarService {
                         }
                     }
                     manager.mark_synced_through(latest_bank.slot());
+                    // Sonic: New L1 banks may hold new L1 VRF requests or callback receipts.
+                    #[cfg(feature = "vrf-relay")]
+                    if let Some(service) = relay_service.as_ref() {
+                        service.notify_l1_bank();
+                    }
                 }
 
                 // Relay workers must release their journal before runtime shutdown/resume.

@@ -143,5 +143,66 @@ class RelayProfileTests(unittest.TestCase):
             path.chmod(0o644)
             with self.assertRaises(ValueError):relay.read_profile(path,sha)
 
+    def l1_fixture(self):
+        profile,identity=self.fixture()
+        worker=profile["configuration"]["worker"]
+        del worker["er_session_context"]
+        worker.update(network="devnet_l1",rpc_url="http://127.0.0.1:8899",ws_url="ws://127.0.0.1:8900",
+            expected_genesis=relay.DEVNET_L1_GENESIS,l1_rpc_url=None,er_session=None,state_dir=str(relay.L1_JOURNAL))
+        profile["configuration"]={"version":1,"mode":"l1",**{key:profile["configuration"][key] for key in ("worker","signer")}}
+        return profile,identity
+
+    def test_direct_l1_profile_uses_this_hosts_l1_rpc_and_its_own_journal(self):
+        profile,identity=self.l1_fixture()
+        self.assertEqual(self.validate(profile,identity),profile["configuration"])
+        self.assertEqual(relay.mode(profile),"l1")
+        self.assertEqual(relay.journal(profile),relay.L1_JOURNAL)
+        checkpoint,_=self.fixture()
+        self.assertEqual(relay.journal(checkpoint),relay.JOURNAL)
+        self.assertNotEqual(relay.L1_JOURNAL,relay.JOURNAL)
+
+    def test_direct_l1_profile_rejects_er_bindings_other_endpoints_and_handoffs(self):
+        profile,identity=self.l1_fixture()
+        for changes in ({"network":"devnet_er"},{"rpc_url":"http://127.0.0.1:8910"},{"ws_url":"ws://127.0.0.1:8901"},
+                        {"ws_url":"ws://203.0.113.1:8900"},{"expected_genesis":"11111111111111111111111111111111"},
+                        {"er_session":identity["session"]},{"er_session_context":identity["context"]},{"l1_rpc_url":"http://127.0.0.1:8899"},
+                        {"state_dir":str(relay.JOURNAL)},{"commitment":"finalized"},{"vrf_key_file":"/secret"},
+                        {"coordinator":"9XHn4tU6H6gibio4omC9Xs2ZCXyqrhTzY3FRidsHuGgm"}):
+            altered=copy.deepcopy(profile); altered["configuration"]["worker"].update(changes)
+            with self.subTest(changes=changes), self.assertRaises(ValueError):self.validate(altered,identity)
+        for signer in ({"retained_policy":{"policy_sha256":"55"*32,"coordinator_programdata_sha256":"66"*32}},
+                       {"historical_policy_sha256":["55"*32]}):
+            altered=copy.deepcopy(profile); altered["configuration"]["signer"].update(signer)
+            with self.subTest(signer=signer), self.assertRaises(ValueError):self.validate(altered,identity)
+        altered=copy.deepcopy(profile); altered["configuration"]["mode"]="checkpoint"
+        with self.assertRaises(ValueError):self.validate(altered,identity)
+        altered=copy.deepcopy(profile); altered["configuration"]["mode"]="er"
+        with self.assertRaises(ValueError):self.validate(altered,identity)
+
+    def test_checkpoint_relay_may_switch_to_direct_l1_but_not_back_or_in_place(self):
+        checkpoint,_=self.fixture(); direct,_=self.l1_fixture()
+        self.assertFalse(relay.retained_transition(None,direct))
+        self.assertFalse(relay.retained_transition(checkpoint,direct))
+        self.assertTrue(relay.retained_transition(direct,direct))
+        with self.assertRaises(ValueError):relay.retained_transition(direct,checkpoint)
+        changed=copy.deepcopy(direct); changed["configuration"]["signer"]["policy_sha256"]="66"*32
+        with self.assertRaises(ValueError):relay.retained_transition(direct,changed)
+
+    def test_signer_readiness_matches_the_profile_mode(self):
+        def upgrade(info):
+            def execute(arguments):
+                if arguments[0]=="systemctl":
+                    return "DynamicUser=yes\nActiveState=active\nSubState=running\nMainPID=42\nRestart=no\nNRestarts=0"
+                return json.dumps(info)
+            return SimpleNamespace(inspect=lambda paths:{str(path):{"mode":0o400,"uid":0} for path in paths},ops=SimpleNamespace(execute=execute))
+        for profile,_ in (self.fixture(),self.l1_fixture()):
+            worker,signer=profile["configuration"]["worker"],profile["configuration"]["signer"]
+            l1=relay.mode(profile)=="l1"
+            info={"version":2 if l1 else 1,"public_key":worker["vrf_public_key"],"policy_sha256":signer["policy_sha256"],
+                  "commitment":"confirmed_l1_request" if l1 else "finalized_portal_checkpoint_membership","arbitrary_alpha":False}
+            relay.preflight(upgrade(info),profile)
+            wrong={**info,"commitment":"finalized_portal_checkpoint_membership" if l1 else "confirmed_l1_request"}
+            with self.subTest(mode=relay.mode(profile)),self.assertRaises(ValueError):relay.preflight(upgrade(wrong),profile)
+
 
 if __name__=="__main__": unittest.main()

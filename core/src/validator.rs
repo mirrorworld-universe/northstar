@@ -1483,6 +1483,7 @@ impl Validator {
                     exit.clone(),
                     &config.er_geyser_plugin_config_files,
                     config.vrf_relay_config.as_deref(),
+                    config.rpc_addrs,
                 )
             });
 
