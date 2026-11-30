@@ -768,7 +768,11 @@ pub fn add_args<'a>(app: App<'a, 'a>, default_args: &'a DefaultArgs) -> App<'a, 
             .value_name("FILE")
             .takes_value(true)
             .requires("portal")
-            .help("Enable the remote-only ER VRF relay using the pinned configuration."),
+            .help(
+                "Enable the remote-only VRF relay using the pinned configuration: checkpoint mode \
+                 (ER requests) or \"mode\": \"l1\" (L1 requests and callbacks through this \
+                 validator's own L1 RPC, no settlement wait).",
+            ),
     )
     .arg(
         Arg::with_name("geyser_plugin_always_enabled")

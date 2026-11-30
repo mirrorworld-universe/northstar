@@ -22,6 +22,10 @@ impl RpcCallError {
     pub fn is_er_admission_rejection(&self) -> bool {
         self.method == "sendTransaction" && self.code == -32600
     }
+    /// The node has not yet observed the requested `minContextSlot`; retrying can succeed.
+    pub fn is_min_context_slot_not_reached(&self) -> bool {
+        self.code == -32016
+    }
 }
 impl fmt::Display for RpcCallError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

@@ -6,7 +6,11 @@ use {
         instructions,
         journal::{Attempt, Journal, Record, Status},
         keys,
-        remote_prover::{CommitmentSource, RelaySettings, RemoteProver, SigningReceipt},
+        remote_prover::{
+            CommitmentSource, RelayMode, RelaySettings, RemoteL1Prover, RemoteProver,
+            SigningReceipt,
+        },
+        request_signer::L1SignResponse,
         rpc::{Account, Confirmation, Rpc, decode_account, number, string},
         settings::Settings,
     },
@@ -26,6 +30,7 @@ use {
 pub(crate) struct ProvedRequest {
     pub result: VrfResult,
     pub receipt: Option<SigningReceipt>,
+    pub l1_receipt: Option<L1SignResponse>,
 }
 pub(crate) trait RequestProver: Send {
     fn public_key(&self) -> [u8; 32];
@@ -261,9 +266,26 @@ impl Worker {
         source: std::sync::Arc<dyn CommitmentSource>,
     ) -> Result<Self> {
         settings.validate()?;
+        ensure!(
+            settings.mode == RelayMode::Checkpoint,
+            "a direct-L1 relay discovers its own requests; use open_l1_relay"
+        );
         let (settings, remote) = settings.into_parts();
         let rpc = Self::checked_rpc(&settings)?;
         let prover = RemoteProver::open(&settings, remote, source)?;
+        Self::open_inner(settings, rpc, Box::new(prover))
+    }
+    /// Opens a relay that discovers Coordinator requests through own-node L1 subscriptions,
+    /// obtains proofs from the direct-L1 signer and submits fulfillment to that L1.
+    pub fn open_l1_relay(settings: RelaySettings) -> Result<Self> {
+        settings.validate()?;
+        ensure!(
+            settings.mode == RelayMode::L1,
+            "checkpoint relay configuration requires a commitment source"
+        );
+        let (settings, remote) = settings.into_parts();
+        let rpc = Self::checked_rpc(&settings)?;
+        let prover = RemoteL1Prover::open(&settings, remote)?;
         Self::open_inner(settings, rpc, Box::new(prover))
     }
     fn checked_rpc(settings: &Settings) -> Result<Rpc> {
@@ -642,6 +664,7 @@ impl Worker {
                 proof_hex: hex::encode(proof.proof),
                 output_hex: hex::encode(proof.output),
                 signing_receipt: proved.receipt,
+                l1_signing_receipt: proved.l1_receipt,
                 attempts: 1,
                 status: Status::Pending,
                 confirmed_slot: None,

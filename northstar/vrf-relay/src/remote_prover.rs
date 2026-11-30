@@ -5,7 +5,9 @@ use {
         credentials, crypto,
         journal::Record,
         portal,
-        request_signer::{SignResponse, loopback_url},
+        request_signer::{
+            L1_SIGNING_COMMITMENT, L1SignRequest, L1SignResponse, SignResponse, loopback_url,
+        },
         rpc::Account,
         service::{ProvedRequest, RequestProver},
         settings::{Network, Settings},
@@ -149,10 +151,28 @@ impl RemoteSignerConfig {
         Ok(())
     }
 }
+/// Where an embedded relay discovers requests and what its remote signer authenticates.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelayMode {
+    /// Requests live in ER state; the signer requires finalized Portal checkpoint membership.
+    #[default]
+    Checkpoint,
+    /// Requests and callbacks live on L1; the signer reads each request from L1 itself.
+    L1,
+}
+impl RelayMode {
+    fn is_checkpoint(&self) -> bool {
+        *self == Self::Checkpoint
+    }
+}
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RelaySettings {
     pub version: u8,
+    /// Absent in existing checkpoint configurations, so their serialized form is unchanged.
+    #[serde(default, skip_serializing_if = "RelayMode::is_checkpoint")]
+    pub mode: RelayMode,
     pub worker: RelayWorkerSettings,
     pub signer: RemoteSignerConfig,
 }
@@ -179,6 +199,9 @@ impl RelaySettings {
     }
     pub fn validate(&self) -> Result<()> {
         ensure!(self.version == 1, "unsupported relay configuration version");
+        if self.mode == RelayMode::L1 {
+            return self.validate_l1();
+        }
         ensure!(
             !matches!(self.worker.0.network, Network::DevnetL1) && self.worker.0.ws_url.is_none(),
             "native ER relay cannot adopt the standalone L1 discovery profile"
@@ -205,6 +228,32 @@ impl RelaySettings {
         }
         self.signer.validate()
     }
+    fn validate_l1(&self) -> Result<()> {
+        let worker = &self.worker.0;
+        ensure!(
+            matches!(worker.network, Network::Local | Network::DevnetL1)
+                && worker.ws_url.is_some()
+                && worker.er_session.is_none()
+                && worker.er_session_context.is_none()
+                && worker.l1_rpc_url.is_none(),
+            "L1 relay requires own-node L1 subscriptions and no ER session"
+        );
+        ensure!(
+            worker.commitment == L1_SIGNING_COMMITMENT,
+            "L1 relay discovers and submits at confirmed commitment"
+        );
+        ensure!(
+            worker.fulfiller != worker.vrf_public_key,
+            "relay transaction wallet must be distinct from the VRF key"
+        );
+        ensure!(
+            self.signer.retained_policy.is_none()
+                && self.signer.historical_policy_sha256.is_empty(),
+            "L1 relay has no retained signer policy handoff"
+        );
+        worker.validate()?;
+        self.signer.validate()
+    }
     pub(crate) fn into_parts(self) -> (Settings, RemoteSignerConfig) {
         (self.worker.0, self.signer)
     }
@@ -214,6 +263,21 @@ impl RelaySettings {
 pub struct SigningReceipt {
     pub witness: RequestWitness,
     pub response: SignResponse,
+}
+fn signer_client(config: &RemoteSignerConfig) -> Result<Client> {
+    let token = credentials::bearer(&config.bearer_token_file)?;
+    let mut authorization = Zeroizing::new(b"Bearer ".to_vec());
+    authorization.extend_from_slice(&token);
+    let mut value = HeaderValue::from_bytes(&authorization)?;
+    value.set_sensitive(true);
+    let mut headers = HeaderMap::new();
+    headers.insert(AUTHORIZATION, value);
+    Ok(Client::builder()
+        .default_headers(headers)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(3))
+        .timeout(Duration::from_secs(25))
+        .build()?)
 }
 pub(crate) struct RemoteProver {
     client: Client,
@@ -234,19 +298,7 @@ impl RemoteProver {
         source: Arc<dyn CommitmentSource>,
     ) -> Result<Self> {
         config.validate()?;
-        let token = credentials::bearer(&config.bearer_token_file)?;
-        let mut authorization = Zeroizing::new(b"Bearer ".to_vec());
-        authorization.extend_from_slice(&token);
-        let mut value = HeaderValue::from_bytes(&authorization)?;
-        value.set_sensitive(true);
-        let mut headers = HeaderMap::new();
-        headers.insert(AUTHORIZATION, value);
-        let client = Client::builder()
-            .default_headers(headers)
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(25))
-            .build()?;
+        let client = signer_client(&config)?;
         Ok(Self {
             client,
             config,
@@ -352,6 +404,10 @@ impl RequestProver for RemoteProver {
         }))
     }
     fn validate_receipt(&self, record: &Record) -> Result<()> {
+        ensure!(
+            record.l1_signing_receipt.is_none(),
+            "checkpoint relay cannot adopt a direct-L1 signing receipt"
+        );
         let receipt = record
             .signing_receipt
             .as_ref()
@@ -406,6 +462,7 @@ impl RequestProver for RemoteProver {
             return Ok(Some(ProvedRequest {
                 result,
                 receipt: Some(receipt),
+                l1_receipt: None,
             }));
         }
         if self
@@ -497,6 +554,207 @@ impl RequestProver for RemoteProver {
         Ok(Some(ProvedRequest {
             result,
             receipt: Some(receipt),
+            l1_receipt: None,
+        }))
+    }
+}
+/// Relay-side client of the direct-L1 signer. Requests come from the worker's own-node L1
+/// subscriptions; the signer independently rereads each one before proving.
+pub(crate) struct RemoteL1Prover {
+    client: Client,
+    config: RemoteSignerConfig,
+    public_key: [u8; 32],
+    coordinator: Pubkey,
+    backpressure_until: Option<Instant>,
+    rejected: BTreeMap<[u8; 32], Instant>,
+    completed: BTreeMap<[u8; 32], (L1SignResponse, Instant)>,
+}
+impl RemoteL1Prover {
+    pub fn open(settings: &Settings, config: RemoteSignerConfig) -> Result<Self> {
+        config.validate()?;
+        ensure!(
+            config.retained_policy.is_none() && config.historical_policy_sha256.is_empty(),
+            "L1 relay has no retained signer policy handoff"
+        );
+        Ok(Self {
+            client: signer_client(&config)?,
+            config,
+            public_key: settings.vrf_public_key.to_bytes(),
+            coordinator: settings.coordinator,
+            backpressure_until: None,
+            rejected: BTreeMap::new(),
+            completed: BTreeMap::new(),
+        })
+    }
+    fn validate(
+        &self,
+        response: &L1SignResponse,
+        address: &Pubkey,
+        request: &Request,
+    ) -> Result<crypto::VrfResult> {
+        ensure!(
+            response.version == 2
+                && response.policy_sha256 == self.config.policy_sha256
+                && response.public_key == Pubkey::new_from_array(self.public_key).to_string()
+                && response.request == address.to_string()
+                && response.alpha_hex == hex::encode(request.alpha)
+                && response.commitment == L1_SIGNING_COMMITMENT
+                && response.observed_l1_slot > request.request_slot
+                && response.observed_l1_slot <= request.deadline_slot
+                && response.request_id.len() == 64
+                && hex::decode(&response.request_id)
+                    .is_ok_and(|bytes| hex::encode(bytes) == response.request_id),
+            "direct-L1 signing receipt binding differs"
+        );
+        let result = response.result()?;
+        crypto::verify_output(&self.public_key, &request.alpha, &result)?;
+        Ok(result)
+    }
+}
+impl RequestProver for RemoteL1Prover {
+    fn public_key(&self) -> [u8; 32] {
+        self.public_key
+    }
+    fn journal_binding(&self, settings: &Settings) -> Result<String> {
+        use sha2::{Digest, Sha256};
+        let base = settings.binding()?;
+        let policy = &self.config.policy_sha256;
+        let endpoint = &self.config.url;
+        Ok(hex::encode(Sha256::digest(format!(
+            "northstar-vrf-relay-l1-journal-v1:{base}:{policy}:{endpoint}"
+        ))))
+    }
+    fn validate_receipt(&self, record: &Record) -> Result<()> {
+        ensure!(
+            record.signing_receipt.is_none(),
+            "direct-L1 relay cannot adopt a checkpoint signing receipt"
+        );
+        let response = record
+            .l1_signing_receipt
+            .as_ref()
+            .context("direct-L1 journal is missing its signing receipt")?;
+        let data = STANDARD.decode(&record.request_base64)?;
+        let request =
+            Request::decode(&self.coordinator, &record.address, &self.coordinator, &data)?;
+        let result = self.validate(response, &record.address, &request)?;
+        ensure!(
+            hex::encode(result.proof) == record.proof_hex
+                && hex::encode(result.output) == record.output_hex,
+            "direct-L1 journal proof differs from its signing receipt"
+        );
+        Ok(())
+    }
+    fn prove(
+        &mut self,
+        address: &Pubkey,
+        account: &Account,
+        request: &Request,
+    ) -> Result<Option<ProvedRequest>> {
+        ensure!(
+            !account.executable && account.owner == self.coordinator,
+            "direct-L1 request account differs"
+        );
+        let input = hash(&[
+            b"relay-l1-completed-proof-cache-v1",
+            address.as_ref(),
+            &account.data,
+        ]);
+        let now = Instant::now();
+        if let Some((response, used)) = self.completed.get_mut(&input) {
+            *used = now;
+            let response = response.clone();
+            let result = self.validate(&response, address, request)?;
+            return Ok(Some(ProvedRequest {
+                result,
+                receipt: None,
+                l1_receipt: Some(response),
+            }));
+        }
+        if self.backpressure_until.is_some_and(|until| now < until) {
+            return Ok(None);
+        }
+        self.rejected
+            .retain(|_, rejected| now.duration_since(*rejected) < Duration::from_secs(60));
+        if self.rejected.contains_key(&input) {
+            return Ok(None);
+        }
+        let body = L1SignRequest {
+            version: 1,
+            request: *address,
+            min_context_slot: request.request_slot.saturating_add(1),
+        };
+        let response = match self
+            .client
+            .post(format!(
+                "{}/v1/sign-l1",
+                self.config.url.trim_end_matches('/')
+            ))
+            .json(&body)
+            .send()
+        {
+            Ok(response) => response,
+            Err(_) => {
+                self.backpressure_until = Some(Instant::now() + Duration::from_secs(1));
+                return Ok(None);
+            }
+        };
+        if matches!(response.status().as_u16(), 409 | 429 | 503) {
+            let seconds = response
+                .headers()
+                .get(reqwest::header::RETRY_AFTER)
+                .and_then(|value| value.to_str().ok())
+                .and_then(|value| value.parse::<u64>().ok())
+                .unwrap_or(1)
+                .clamp(1, 30);
+            self.backpressure_until = Some(Instant::now() + Duration::from_secs(seconds));
+            return Ok(None);
+        }
+        if response.status() == reqwest::StatusCode::UNPROCESSABLE_ENTITY {
+            if self.rejected.len() >= 1024
+                && let Some(oldest) = self
+                    .rejected
+                    .iter()
+                    .min_by_key(|(_, instant)| **instant)
+                    .map(|(key, _)| *key)
+            {
+                self.rejected.remove(&oldest);
+            }
+            self.rejected.insert(input, Instant::now());
+            eprintln!(
+                "{}",
+                serde_json::json!({ "event" : "remote_l1_request_rejected",
+                "request" : address.to_string() })
+            );
+            return Ok(None);
+        }
+        ensure!(
+            response.status().is_success(),
+            "direct-L1 signing request was not qualified"
+        );
+        let mut bytes = Vec::new();
+        response.take(32 * 1024 + 1).read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() <= 32 * 1024,
+            "direct-L1 signing response exceeds bounds"
+        );
+        let response: L1SignResponse =
+            serde_json::from_slice(&bytes).context("invalid direct-L1 signing response")?;
+        let result = self.validate(&response, address, request)?;
+        if self.completed.len() >= northstar_vrf_protocol::MAX_STATE_ACCOUNTS
+            && let Some(oldest) = self
+                .completed
+                .iter()
+                .min_by_key(|(_, (_, used))| *used)
+                .map(|(key, _)| *key)
+        {
+            self.completed.remove(&oldest);
+        }
+        self.completed
+            .insert(input, (response.clone(), Instant::now()));
+        Ok(Some(ProvedRequest {
+            result,
+            receipt: None,
+            l1_receipt: Some(response),
         }))
     }
 }

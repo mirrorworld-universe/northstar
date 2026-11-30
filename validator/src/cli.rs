@@ -918,7 +918,11 @@ pub fn test_app<'a>(version: &'a str, default_args: &'a DefaultTestArgs) -> App<
                 .value_name("FILE")
                 .takes_value(true)
                 .requires("portal")
-                .help("Enable the remote-only ER VRF relay using the pinned configuration."),
+                .help(
+                    "Enable the remote-only VRF relay using the pinned configuration: checkpoint \
+                     mode (ER requests) or \"mode\": \"l1\" (L1 requests and callbacks through \
+                     this validator's own L1 RPC, no settlement wait).",
+                ),
         )
         .arg(
             Arg::with_name("enable_scheduler_bindings")
