@@ -5,10 +5,14 @@ import os
 from pathlib import Path
 import re
 import stat
+from urllib.parse import urlsplit
 from continuity_rollout_state import canonical, immutable_json, require
 
 PROFILE = Path("/solana/northstar/vrf-isolated/profile.json")
 JOURNAL = Path("/solana/northstar/vrf-isolated/relay-journal")
+# Sonic: a direct-L1 relay keeps its own journal; its binding differs from the checkpoint relay's.
+L1_JOURNAL = Path("/solana/northstar/vrf-isolated/l1-relay-journal")
+DEVNET_L1_GENESIS = "EtWTRABZaYq6iMfeYKouRu166VU2xqa1wcaWoxPkrZBG"
 FULFILLER = Path("/etc/northstar-vrf-relay/fulfiller.json")
 BEARER = Path("/etc/northstar-vrf-relay/bearer")
 CREDENTIALS = "/run/northstar-vrf-relay/"
@@ -30,17 +34,46 @@ def read_profile(path, expected):
     return value
 
 
+def mode(profile):
+    """Sonic: "checkpoint" serves ER requests after settlement; "l1" serves L1 requests directly."""
+    value=profile["configuration"].get("mode","checkpoint")
+    require(value in ("checkpoint","l1"),"unknown relay mode")
+    return value
+
+
+def journal(profile):
+    return L1_JOURNAL if profile is not None and mode(profile)=="l1" else JOURNAL
+
+
+def l1_pubsub(l1_rpc):
+    url=urlsplit(l1_rpc)
+    require(url.scheme=="http" and url.hostname=="127.0.0.1" and url.port and url.path in ("","/"),"direct-L1 relay requires this host's loopback L1 RPC")
+    return "ws://127.0.0.1:"+str(url.port+1)
+
+
 def validate(profile, identity, genesis, l1_rpc, er_rpc):
     require(profile.get("version")==1 and profile.get("context")==identity["context"],"relay retained context differs")
     config=profile.get("configuration")
-    require(isinstance(config,dict) and set(config)=={"version","worker","signer"} and config["version"]==1,"relay configuration schema differs")
+    require(isinstance(config,dict) and set(config) in ({"version","worker","signer"},{"version","mode","worker","signer"})
+            and config["version"]==1,"relay configuration schema differs")
+    direct_l1=mode(profile)=="l1"
+    require(not direct_l1 or config["mode"]=="l1","explicit relay mode must be l1")
     worker,signer=config["worker"],config["signer"]
     allowed={"network","rpc_url","ws_url","expected_genesis","l1_rpc_url","er_session","er_session_context","coordinator","verifier","coordinator_programdata_sha256","verifier_programdata_sha256","vrf_public_key","fulfiller","signer_file","state_dir","commitment","allowed_consumers","request_addresses","allow_store","poll_ms","max_attempts","max_records"}
-    require(isinstance(worker,dict) and allowed-{"ws_url","request_addresses"} <= set(worker) <= allowed
-            and "vrf_key_file" not in worker,"relay cannot receive a VRF credential or incomplete settings")
-    require(worker.get("network")=="devnet_er" and worker.get("rpc_url")==er_rpc and worker.get("l1_rpc_url")==l1_rpc
-            and worker.get("expected_genesis")==genesis and worker.get("er_session")==identity["session"]
-            and worker.get("er_session_context")==identity["context"] and not worker.get("ws_url") and not worker.get("request_addresses"),"relay endpoint/session binding differs")
+    if direct_l1:
+        # Requests, fulfillment and callbacks use this validator's own L1 JSON-RPC and PubSub.
+        require(isinstance(worker,dict) and allowed-{"er_session_context","request_addresses"} <= set(worker) <= allowed-{"er_session_context"}
+                and "vrf_key_file" not in worker,"relay cannot receive a VRF credential or incomplete settings")
+        require(worker.get("network")=="devnet_l1" and worker.get("rpc_url")==l1_rpc and worker.get("ws_url")==l1_pubsub(l1_rpc)
+                and worker.get("expected_genesis")==DEVNET_L1_GENESIS and worker.get("l1_rpc_url") is None
+                and worker.get("er_session") is None and not worker.get("request_addresses"),"direct-L1 relay endpoint binding differs")
+        require("retained_policy" not in signer and "historical_policy_sha256" not in signer,"direct-L1 relay has no retained signer handoff")
+    else:
+        require(isinstance(worker,dict) and allowed-{"ws_url","request_addresses"} <= set(worker) <= allowed
+                and "vrf_key_file" not in worker,"relay cannot receive a VRF credential or incomplete settings")
+        require(worker.get("network")=="devnet_er" and worker.get("rpc_url")==er_rpc and worker.get("l1_rpc_url")==l1_rpc
+                and worker.get("expected_genesis")==genesis and worker.get("er_session")==identity["session"]
+                and worker.get("er_session_context")==identity["context"] and not worker.get("ws_url") and not worker.get("request_addresses"),"relay endpoint/session binding differs")
     require(isinstance(worker.get("allowed_consumers"),list),"relay callback list differs")
     roles=[worker.get(name) for name in ("coordinator","verifier","vrf_public_key","fulfiller")]+worker["allowed_consumers"]
     alphabet="123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
@@ -50,7 +83,7 @@ def validate(profile, identity, genesis, l1_rpc, er_rpc):
         for char in address: number=number*58+alphabet.index(char)
         require(number>0 and (number.bit_length()+7)//8+len(address)-len(address.lstrip("1"))==32,"relay public identity must encode 32 nonzero bytes")
     require(len(set(roles))==len(roles) and worker["coordinator"]!="9XHn4tU6H6gibio4omC9Xs2ZCXyqrhTzY3FRidsHuGgm", "relay requires dedicated identities, not the public L1 coordinator")
-    require(worker.get("signer_file")==CREDENTIALS+"vrf-relay-fulfiller" and worker.get("state_dir")==str(JOURNAL)
+    require(worker.get("signer_file")==CREDENTIALS+"vrf-relay-fulfiller" and worker.get("state_dir")==str(journal(profile))
             and worker.get("fulfiller")!=worker.get("vrf_public_key") and worker.get("commitment")=="confirmed","relay wallet/journal policy differs")
     require(worker.get("allow_store") is False and isinstance(worker.get("allowed_consumers"),list) and len(worker["allowed_consumers"])==1
             and type(worker.get("poll_ms")) is int and 2000<=worker["poll_ms"]<=10000
@@ -85,6 +118,11 @@ def validate(profile, identity, genesis, l1_rpc, er_rpc):
 
 def retained_transition(previous,profile):
     if previous==profile:return True
+    if mode(profile)=="l1":
+        # Sonic: switching to direct-L1 starts a fresh relay journal; it is not a retained handoff.
+        require(previous is None or mode(previous)=="checkpoint","an active direct-L1 relay cannot change in place")
+        return False
+    require(previous is None or mode(previous)=="checkpoint","a direct-L1 relay cannot return to checkpoint mode")
     retained=profile['configuration']['signer'].get('retained_policy')
     if previous is None:
         require(retained is None,'retained relay requires a qualified previous profile')
@@ -157,9 +195,11 @@ def preflight(upgrade, profile):
             and properties.get("Restart")=="no" and properties.get("NRestarts")=="0" and properties.get("MainPID", "0").isdigit()
             and int(properties["MainPID"])>0,"isolated signer service is not independently ready")
     info=json.loads(upgrade.ops.execute(["sudo","-n","python3","-B",Path(__file__).resolve(),"info"]))
-    require(info.get("version")==1 and info.get("public_key")==profile["configuration"]["worker"]["vrf_public_key"]
+    direct_l1=mode(profile)=="l1"
+    require(info.get("version")==(2 if direct_l1 else 1) and info.get("public_key")==profile["configuration"]["worker"]["vrf_public_key"]
             and info.get("policy_sha256")==profile["configuration"]["signer"]["policy_sha256"]
-            and info.get("commitment")=="finalized_portal_checkpoint_membership" and info.get("arbitrary_alpha") is False,"isolated signer policy differs")
+            and info.get("commitment")==("confirmed_l1_request" if direct_l1 else "finalized_portal_checkpoint_membership")
+            and info.get("arbitrary_alpha") is False,"isolated signer policy differs")
 
 
 def install(upgrade):
@@ -171,18 +211,19 @@ def install(upgrade):
     path=upgrade.runtime/"vrf-relay.json"
     source=upgrade.control/"vrf-relay.json"
     immutable_json(source,profile["configuration"])
-    observed=upgrade.inspect([path,JOURNAL])
+    relay_journal=journal(profile)
+    observed=upgrade.inspect([path,relay_journal])
     if observed[str(path)].get("absent"):
         upgrade.ops.execute(["sudo","-n","install","-m","400","-o",uid,"-g",gid,source,path])
     else:
         require(observed[str(path)].get("sha256")==configuration_hash(profile) and observed[str(path)].get("uid")==int(uid)
                 and observed[str(path)].get("mode")==0o400,"installed relay configuration differs")
-    if observed[str(JOURNAL)].get("absent"):
-        upgrade.ops.execute(["sudo","-n","install","-d","-m","700","-o",uid,"-g",gid,JOURNAL])
+    if observed[str(relay_journal)].get("absent"):
+        upgrade.ops.execute(["sudo","-n","install","-d","-m","700","-o",uid,"-g",gid,relay_journal])
     else:
-        require(observed[str(JOURNAL)].get("directory") is True and observed[str(JOURNAL)].get("uid")==int(uid)
-                and observed[str(JOURNAL)].get("mode")==0o700,"relay journal ownership differs")
-    upgrade.ops.flush([path,source,JOURNAL,JOURNAL.parent])
+        require(observed[str(relay_journal)].get("directory") is True and observed[str(relay_journal)].get("uid")==int(uid)
+                and observed[str(relay_journal)].get("mode")==0o700,"relay journal ownership differs")
+    upgrade.ops.flush([path,source,relay_journal,relay_journal.parent])
 
 
 def verify(upgrade):
