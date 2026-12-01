@@ -807,6 +807,25 @@ pub fn build_settlement_plan(
     er_slot: Slot,
     receipt_balances: Vec<ReceiptBalanceSettlement>,
 ) -> Option<SettlementPlan> {
+    build_plan(diff, delegated_accounts, er_slot, receipt_balances, false)
+}
+
+pub(crate) fn build_continuity_settlement_plan(
+    diff: &ErStateDiff,
+    delegated_accounts: &HashSet<Pubkey>,
+    er_slot: Slot,
+    receipt_balances: Vec<ReceiptBalanceSettlement>,
+) -> Option<SettlementPlan> {
+    build_plan(diff, delegated_accounts, er_slot, receipt_balances, true)
+}
+
+fn build_plan(
+    diff: &ErStateDiff,
+    delegated_accounts: &HashSet<Pubkey>,
+    er_slot: Slot,
+    receipt_balances: Vec<ReceiptBalanceSettlement>,
+    coalesce: bool,
+) -> Option<SettlementPlan> {
     let mut chunks = vec![];
     let mut owner_changes = vec![];
     let mut lamport_candidates = vec![];
@@ -877,6 +896,7 @@ pub fn build_settlement_plan(
             account_diff.pubkey,
             l1_account.data(),
             er_account.data(),
+            coalesce,
         ));
     }
 
@@ -1005,35 +1025,35 @@ impl SettlementUnsupportedChange {
     }
 }
 
-fn data_chunks_for_account(pubkey: Pubkey, l1_data: &[u8], er_data: &[u8]) -> Vec<SettlementChunk> {
+fn data_chunks_for_account(
+    pubkey: Pubkey,
+    l1_data: &[u8],
+    er_data: &[u8],
+    coalesce: bool,
+) -> Vec<SettlementChunk> {
     debug_assert_eq!(l1_data.len(), er_data.len());
 
+    let mut changed = l1_data
+        .iter()
+        .zip(er_data)
+        .enumerate()
+        .filter_map(|(offset, (before, after))| (before != after).then_some(offset))
+        .peekable();
     let mut chunks = vec![];
-    let mut index = 0;
-    while index < er_data.len() {
-        if l1_data[index] == er_data[index] {
-            index += 1;
-            continue;
+    while let Some(start) = changed.next() {
+        let mut end = start;
+        // Portal writes have a fixed-size wire payload even for short chunks.
+        while let Some(offset) = changed.next_if(|&offset| {
+            offset - start < MAX_SETTLEMENT_CHUNK && (coalesce || offset == end + 1)
+        }) {
+            end = offset;
         }
-
-        let range_start = index;
-        index += 1;
-        while index < er_data.len() && l1_data[index] != er_data[index] {
-            index += 1;
-        }
-
-        for (chunk_index, data) in er_data[range_start..index]
-            .chunks(MAX_SETTLEMENT_CHUNK)
-            .enumerate()
-        {
-            chunks.push(SettlementChunk {
-                account: pubkey,
-                account_data_offset: (range_start + chunk_index * MAX_SETTLEMENT_CHUNK) as u32,
-                data: data.to_vec(),
-            });
-        }
+        chunks.push(SettlementChunk {
+            account: pubkey,
+            account_data_offset: start as u32,
+            data: er_data[start..=end].to_vec(),
+        });
     }
-
     chunks
 }
 
@@ -1197,13 +1217,15 @@ mod tests {
     #[test]
     fn unchanged_data_produces_no_chunks() {
         let pubkey = Pubkey::new_unique();
-        assert!(data_chunks_for_account(pubkey, &[1, 2, 3], &[1, 2, 3]).is_empty());
+        for coalesce in [false, true] {
+            assert!(data_chunks_for_account(pubkey, &[1, 2, 3], &[1, 2, 3], coalesce).is_empty());
+        }
     }
 
     #[test]
     fn chunks_only_changed_ranges() {
         let pubkey = Pubkey::new_unique();
-        let chunks = data_chunks_for_account(pubkey, &[0, 0, 0, 0, 0], &[0, 7, 8, 0, 9]);
+        let chunks = data_chunks_for_account(pubkey, &[0, 0, 0, 0, 0], &[0, 7, 8, 0, 9], false);
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[0].account, pubkey);
         assert_eq!(chunks[0].account_data_offset, 1);
@@ -1213,11 +1235,71 @@ mod tests {
     }
 
     #[test]
+    fn callback_projection_uses_one_data_write_per_consumer() {
+        let pubkey = Pubkey::new_unique();
+        let owner = Pubkey::new_unique();
+        let mut l1 = [0; 186];
+        l1[..40].fill(42);
+        l1[149..].fill(42);
+        let mut er = l1;
+        er[41..137].fill(7);
+        er[80] = 0;
+        er[137..145].copy_from_slice(&1_100_061_280_949_u64.to_le_bytes());
+        er[145..149].copy_from_slice(&1_u32.to_le_bytes());
+        let diff = diff_for_account(
+            pubkey,
+            Some(account(&l1, 10, &owner)),
+            account(&er, 10, &owner),
+        );
+        let delegated = HashSet::from([pubkey]);
+        let legacy = build_settlement_plan(&diff, &delegated, 5, vec![]).unwrap();
+        let plan = build_continuity_settlement_plan(&diff, &delegated, 5, vec![]).unwrap();
+
+        assert_eq!(legacy.chunks.len(), 4);
+        assert_eq!(
+            plan.chunks.len(),
+            1,
+            "one Portal write for a small callback projection"
+        );
+        assert_eq!(plan.checksum, plan.recomputed_checksum());
+        let chunk = &plan.chunks[0];
+        assert_eq!(chunk.account, pubkey);
+        let start = chunk.account_data_offset as usize;
+        l1[start..start + chunk.data.len()].copy_from_slice(&chunk.data);
+        assert_eq!(l1, er);
+    }
+
+    #[test]
+    fn coalesced_data_never_exceeds_the_portal_chunk_limit() {
+        let pubkey = Pubkey::new_unique();
+        let mut l1 = vec![42; 2 * MAX_SETTLEMENT_CHUNK];
+        let mut er = l1.clone();
+        er[1] = 7;
+        er[MAX_SETTLEMENT_CHUNK] = 8;
+        er[MAX_SETTLEMENT_CHUNK + 1] = 9;
+        let chunks = data_chunks_for_account(pubkey, &l1, &er, true);
+
+        assert_eq!(chunks.len(), 2);
+        assert_eq!(chunks[0].account_data_offset, 1);
+        assert_eq!(chunks[0].data.len(), MAX_SETTLEMENT_CHUNK);
+        assert_eq!(
+            chunks[1].account_data_offset,
+            (MAX_SETTLEMENT_CHUNK + 1) as u32
+        );
+        assert_eq!(chunks[1].data, vec![9]);
+        for chunk in chunks {
+            let start = chunk.account_data_offset as usize;
+            l1[start..start + chunk.data.len()].copy_from_slice(&chunk.data);
+        }
+        assert_eq!(l1, er);
+    }
+
+    #[test]
     fn large_changed_range_is_split() {
         let pubkey = Pubkey::new_unique();
         let l1_data = vec![0; MAX_SETTLEMENT_CHUNK + 1];
         let er_data = vec![1; MAX_SETTLEMENT_CHUNK + 1];
-        let chunks = data_chunks_for_account(pubkey, &l1_data, &er_data);
+        let chunks = data_chunks_for_account(pubkey, &l1_data, &er_data, false);
         assert_eq!(chunks.len(), 2);
         assert_eq!(chunks[0].account_data_offset, 0);
         assert_eq!(chunks[0].data.len(), MAX_SETTLEMENT_CHUNK);

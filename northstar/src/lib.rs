@@ -682,7 +682,12 @@ impl Manager {
         } else {
             runtime.settlement_token_withdrawals(er_slot)
         };
-        let mut plan = build_settlement_plan(
+        let build_plan = if continuity.is_some() {
+            settlement::build_continuity_settlement_plan
+        } else {
+            build_settlement_plan
+        };
+        let mut plan = build_plan(
             &diff,
             &runtime.delegated_accounts(),
             er_slot,

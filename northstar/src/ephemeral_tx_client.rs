@@ -2228,6 +2228,29 @@ impl NotifyKeyUpdate for EphemeralTransactionClient {
 }
 
 impl solana_rpc::rpc::ErTxExecutor for EphemeralTransactionClient {
+    fn checkpoint_admission(&self) -> Option<solana_rpc::northstar::ErAdmissionStatus> {
+        let _bank_operation_guard = self.bank_operation_lock.lock().unwrap();
+        let session = (*self.session_pda.read().unwrap())?;
+        let bank_slot = self.bank().slot();
+        let ready = self.active.load(Ordering::Relaxed)
+            && self.pending_ingress_v2.load(Ordering::Acquire) == 0
+            && self.l1_delegation_context.read().unwrap().is_some();
+        let store = self.lineage_store_v2()?;
+        let store = store.lock().unwrap();
+        let remaining_transitions = if ready {
+            store.admission_capacity(bank_slot)
+        } else {
+            0
+        };
+        Some(solana_rpc::northstar::ErAdmissionStatus {
+            session: session.to_string(),
+            bank_slot,
+            accepted_er_slot: store.accepted_head().map(|head| head.er_slot),
+            sealed_er_slot: store.sealed().map(|head| head.er_slot),
+            remaining_transitions,
+        })
+    }
+
     fn prepare_preflight(
         &self,
         transaction: &VersionedTransaction,
