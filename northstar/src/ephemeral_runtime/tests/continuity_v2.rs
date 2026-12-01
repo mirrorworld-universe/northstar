@@ -270,6 +270,14 @@ fn regression_v2_capacity_backpressure_preserves_signed_retry_across_settlement(
             for _ in initial..crate::checkpoint_v2::MAX_CHECKPOINT_TRANSITIONS_V2 {
                 fixture.transfer(runtime, Pubkey::new_unique(), 1_000_000);
             }
+            assert_eq!(
+                runtime
+                    ._tx_client
+                    .checkpoint_admission()
+                    .unwrap()
+                    .remaining_transitions,
+                0
+            );
             let transaction = VersionedTransaction::from(Transaction::new_signed_with_payer(
                 &[transfer(&fixture.payer.pubkey(), &recipient, 1_000_000)],
                 Some(&fixture.payer.pubkey()),
@@ -343,7 +351,7 @@ fn regression_v2_rpc_acknowledges_successor_before_l1_settlement() {
         solana_commitment_config::{CommitmentConfig, CommitmentLevel},
         solana_rpc::rpc::ErTxExecutor,
         solana_rpc_client::rpc_client::RpcClient,
-        solana_rpc_client_types::config::RpcSendTransactionConfig,
+        solana_rpc_client_types::{config::RpcSendTransactionConfig, request::RpcRequest},
     };
     let fixture = Fixture::new();
     let mut root = fixture.parent.clone();
@@ -387,6 +395,25 @@ fn regression_v2_rpc_acknowledges_successor_before_l1_settlement() {
         ));
         let wire = bincode::serialize(&tx).unwrap();
         let rpc = RpcClient::new(runtime.rpc_addr());
+        let admission = || {
+            rpc.send::<serde_json::Value>(
+                RpcRequest::Custom {
+                    method: "getErAdmissionStatus",
+                },
+                serde_json::json!([]),
+            )
+            .unwrap()
+        };
+        let before = admission();
+        assert_eq!(before["session"], fixture.session.to_string());
+        assert!(before["acceptedErSlot"].is_null());
+        let sealed_slot = runtime.checkpoint_artifact_v2().unwrap().checkpoint.er_slot;
+        assert_eq!(before["sealedErSlot"], sealed_slot);
+        assert!(before["bankSlot"].as_u64().unwrap() > sealed_slot);
+        assert_eq!(
+            before["remainingTransitions"],
+            crate::checkpoint_v2::MAX_CHECKPOINT_TRANSITIONS_V2
+        );
         let signature = rpc
             .send_transaction_with_config(
                 &tx,
@@ -418,6 +445,13 @@ fn regression_v2_rpc_acknowledges_successor_before_l1_settlement() {
             );
             std::thread::sleep(Duration::from_millis(20));
         };
+        let after = admission();
+        assert!(after["bankSlot"].as_u64().unwrap() >= receipt);
+        assert_eq!(after["sealedErSlot"], before["sealedErSlot"]);
+        assert_eq!(
+            after["remainingTransitions"],
+            crate::checkpoint_v2::MAX_CHECKPOINT_TRANSITIONS_V2 - 1
+        );
         let prefix = runtime.checkpoint_artifact_v2().unwrap();
         assert!(
             receipt > prefix.checkpoint.er_slot,

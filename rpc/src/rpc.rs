@@ -310,6 +310,11 @@ pub enum ErTxError {
 /// `SendTransactionService` (queue/batch/retry are pointless on a single
 /// in-process ER node).
 pub trait ErTxExecutor: std::marker::Send + std::marker::Sync {
+    // Sonic: Advisory snapshot; execution still checks its admission window under lock.
+    fn checkpoint_admission(&self) -> Option<crate::northstar::ErAdmissionStatus> {
+        None
+    }
+
     // Sonic: Recover verified L1 bindings before sendTransaction selects its preflight bank.
     fn prepare_preflight(
         &self,
