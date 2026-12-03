@@ -687,13 +687,19 @@ impl EphemeralTransactionClient {
                 if store.sealed().is_some() {
                     return Ok(true);
                 }
-                if store.unsealed().is_empty() {
+                let batch = store.next_checkpoint_transitions();
+                let Some(last) = batch.last() else {
                     return Ok(false);
-                }
+                };
+                let slot = if batch.len() == store.unsealed().len() {
+                    self.bank().slot()
+                } else {
+                    last.er_slot
+                };
                 let artifact = crate::checkpoint_v2::build_checkpoint_artifact_v2(
                     store.accepted_state(),
-                    self.bank().slot(),
-                    store.unsealed(),
+                    slot,
+                    batch,
                 )
                 .map_err(std::io::Error::other)?;
                 let (checkpoint, _) = northstar_portal::find_checkpoint_pda(
@@ -1172,9 +1178,10 @@ impl EphemeralTransactionClient {
             return;
         }
         let bank = self.bank();
-        let capacity_blocked = self
-            .lineage_store_v2()
-            .is_some_and(|store| txs.len() > store.lock().unwrap().admission_capacity(bank.slot()));
+        let capacity_blocked = self.lineage_store_v2().is_some_and(|store| {
+            txs.len() > crate::checkpoint_v2::MAX_CHECKPOINT_TRANSITIONS_V2
+                || txs.len() > store.lock().unwrap().admission_capacity(bank.slot())
+        });
         if (ingress.is_none() && self.checkpoint_awaits_settlement()) || capacity_blocked {
             warn!("ER transaction rejected: canonical checkpoint awaits settlement");
             return;
