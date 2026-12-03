@@ -435,9 +435,6 @@ impl RequestProver for RemoteProver {
         self.confirmed_policy.is_some() || self.config.retained_policy.is_some()
     }
     fn candidates(&self) -> Option<Result<Vec<Pubkey>>> {
-        if self.confirmed_policy.is_some() {
-            return None;
-        }
         Some(self.source.candidates().and_then(|mut candidates| {
             ensure!(
                 candidates.len() <= northstar_vrf_protocol::MAX_STATE_ACCOUNTS,

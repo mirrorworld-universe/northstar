@@ -149,6 +149,7 @@ impl Bootstrap {
         let source = Arc::new(Source {
             source,
             coordinator: worker.coordinator,
+            confirmed: self.config.version == 2,
         });
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = stop.clone();
@@ -207,13 +208,18 @@ impl Bootstrap {
 struct Source {
     source: VrfCommitmentSource,
     coordinator: solana_pubkey::Pubkey,
+    confirmed: bool,
 }
 impl CommitmentSource for Source {
     fn candidates(&self) -> Result<Vec<solana_pubkey::Pubkey>> {
-        Ok(self.source.candidates(
-            &self.coordinator,
-            &northstar_vrf_relay::accounts::discriminator("account", "RequestAccount"),
-        )?)
+        let discriminator =
+            northstar_vrf_relay::accounts::discriminator("account", "RequestAccount");
+        Ok(if self.confirmed {
+            self.source
+                .confirmed_candidates(&self.coordinator, &discriminator)?
+        } else {
+            self.source.candidates(&self.coordinator, &discriminator)?
+        })
     }
     fn witness(
         &self,

@@ -107,6 +107,11 @@ class RelayProfileTests(unittest.TestCase):
         with self.assertRaises(ValueError):relay.retained_transition(previous,changed)
         changed=copy.deepcopy(current);del changed['confirmed_signer']
         with self.assertRaises(ValueError):self.validate(changed,identity)
+        changed=copy.deepcopy(current);changed['confirmed_signer']['relay_source_revision']='a'*40
+        self.assertEqual(self.validate(changed,identity),changed['configuration'])
+        self.assertFalse(relay.retained_transition(current,changed))
+        changed['confirmed_signer']['binary_sha256']='b'*64
+        with self.assertRaises(ValueError):relay.retained_transition(current,changed)
 
     def test_active_profile_changes_require_an_explicit_retained_handoff(self):
         previous,identity=self.fixture();changed=copy.deepcopy(previous)
