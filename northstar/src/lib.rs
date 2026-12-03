@@ -674,9 +674,7 @@ impl Manager {
         } else {
             None
         };
-        #[cfg(not(feature = "checkpoint-continuity-v2"))]
-        let sealed = None;
-        let (er_slot, diff, delegated, receipt_balances) = sealed.unwrap_or_else(|| {
+        let live_settlement_inputs = || {
             (
                 checkpoint.as_ref().map_or_else(
                     || runtime.bank().slot(),
@@ -686,7 +684,12 @@ impl Manager {
                 runtime.delegated_accounts(),
                 runtime.settlement_receipt_balances(session_pda),
             )
-        });
+        };
+        #[cfg(feature = "checkpoint-continuity-v2")]
+        let (er_slot, diff, delegated, receipt_balances) =
+            sealed.unwrap_or_else(live_settlement_inputs);
+        #[cfg(not(feature = "checkpoint-continuity-v2"))]
+        let (er_slot, diff, delegated, receipt_balances) = live_settlement_inputs();
         #[cfg(not(feature = "checkpoint-continuity-v2"))]
         let token_withdrawals = runtime.settlement_token_withdrawals(er_slot);
         #[cfg(feature = "checkpoint-continuity-v2")]

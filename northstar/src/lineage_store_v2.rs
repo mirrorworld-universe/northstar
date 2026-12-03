@@ -415,6 +415,7 @@ impl CheckpointLineageStoreV2 {
     pub(crate) fn next_checkpoint_transitions(&self) -> &[RecordedTransitionV2] {
         &self.unsealed()[..prefix_len(self.unsealed())]
     }
+    #[cfg(any(test, feature = "checkpoint-continuity-v2"))]
     pub(crate) fn sealed_state(&self) -> io::Result<Option<CommittedStateV2>> {
         self.sealed()
             .map(|_| self.capsule.checkpoint_prefix_state())
