@@ -78,6 +78,17 @@ pub struct RpcNorthStarSyncStatus {
     pub checkpoint_error: Option<String>,
 }
 
+/// Sonic: Read-only snapshot of continuity admission. It does not reserve capacity.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ErAdmissionStatus {
+    pub session: String,
+    pub bank_slot: Slot,
+    pub accepted_er_slot: Option<Slot>,
+    pub sealed_er_slot: Option<Slot>,
+    pub remaining_transitions: usize,
+}
+
 #[rpc]
 pub trait NorthStar {
     type Metadata;
@@ -90,6 +101,9 @@ pub trait NorthStar {
 
     #[rpc(meta, name = "northstarSysGetSyncStatus")]
     fn get_sync_status(&self, meta: Self::Metadata) -> Result<RpcNorthStarSyncStatus>;
+
+    #[rpc(meta, name = "getErAdmissionStatus")]
+    fn get_er_admission_status(&self, meta: Self::Metadata) -> Result<Option<ErAdmissionStatus>>;
 }
 
 pub struct NorthStarImpl;
@@ -124,6 +138,13 @@ impl NorthStar for NorthStarImpl {
                 data: None,
             }),
         }
+    }
+
+    fn get_er_admission_status(&self, meta: Self::Metadata) -> Result<Option<ErAdmissionStatus>> {
+        Ok(meta
+            .er_tx_executor
+            .as_ref()
+            .and_then(|executor| executor.checkpoint_admission()))
     }
 
     fn get_sync_status(&self, meta: Self::Metadata) -> Result<RpcNorthStarSyncStatus> {

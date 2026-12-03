@@ -147,6 +147,23 @@ impl VrfCommitmentSource {
         coordinator: &Pubkey,
         discriminator: &[u8; 8],
     ) -> io::Result<Vec<Pubkey>> {
+        self.candidates_from_lineage(coordinator, discriminator, false)
+    }
+
+    pub fn confirmed_candidates(
+        &self,
+        coordinator: &Pubkey,
+        discriminator: &[u8; 8],
+    ) -> io::Result<Vec<Pubkey>> {
+        self.candidates_from_lineage(coordinator, discriminator, true)
+    }
+
+    fn candidates_from_lineage(
+        &self,
+        coordinator: &Pubkey,
+        discriminator: &[u8; 8],
+        include_successor: bool,
+    ) -> io::Result<Vec<Pubkey>> {
         let Some(store) = self.store.upgrade() else {
             return Ok(Vec::new());
         };
@@ -156,11 +173,15 @@ impl VrfCommitmentSource {
         if store.is_poisoned() {
             return Err(io::Error::other("lineage persistence is quarantined"));
         }
-        if store.accepted_head().is_none() {
+        if !include_successor && store.accepted_head().is_none() {
             return Ok(Vec::new());
         }
-        Ok(store
-            .accepted_state()
+        // The live lineage enumerates candidates only. The signer rereads the account at ER confirmed.
+        let working = include_successor
+            .then(|| store.working_state())
+            .transpose()?;
+        let state = working.as_ref().unwrap_or_else(|| store.accepted_state());
+        Ok(state
             .accounts()
             .iter()
             .filter(|(_, account)| {
@@ -292,6 +313,70 @@ mod tests {
             .unwrap()
             .is_none());
         CheckpointLineageStoreV2::open(&directory, identity, None, StartupModeV2::Resume).unwrap();
+    }
+
+    #[test]
+    fn confirmed_discovery_finds_pending_request_without_an_accepted_head() {
+        use {
+            crate::{
+                continuity_v2::{CommittedAccountV2, RecordedTransitionV2, TransitionPayloadV2},
+                lineage_store_v2::StartupModeV2,
+            },
+            std::sync::Arc,
+        };
+        let root = tempfile::tempdir().unwrap();
+        let mut store = CheckpointLineageStoreV2::open(
+            &root.path().join("lineage"),
+            *state().identity(),
+            None,
+            StartupModeV2::InitializeNew,
+        )
+        .unwrap();
+        let before = store.working_state().unwrap();
+        let addr = [7; 32];
+        let pre = vec![(addr, CommittedAccountV2::empty())];
+        let mut bytes = vec![1; 10];
+        bytes[9] = 0;
+        let post = vec![(
+            addr,
+            CommittedAccountV2 {
+                owner: [9; 32],
+                lamports: 1,
+                data: bytes,
+                executable: false,
+                rent_epoch: 0,
+            },
+        )];
+        let mut after = before.clone();
+        after.apply_execution(&pre, &post).unwrap();
+        store
+            .append(RecordedTransitionV2 {
+                er_slot: 1,
+                before: before.opening().unwrap(),
+                after: after.opening().unwrap(),
+                payload: TransitionPayloadV2::Execution {
+                    transaction: vec![1],
+                    pre,
+                    post,
+                    execution_result: vec![],
+                    replay: vec![],
+                },
+                readonly_l1_values: vec![],
+                settlement_effects: vec![],
+            })
+            .unwrap();
+        let store = Arc::new(Mutex::new(store));
+        let source = VrfCommitmentSource::new(Arc::downgrade(&store));
+        let coordinator = Pubkey::new_from_array([9; 32]);
+        assert_eq!(
+            source.confirmed_candidates(&coordinator, &[1; 8]).unwrap(),
+            vec![Pubkey::new_from_array(addr)]
+        );
+        assert!(source.candidates(&coordinator, &[1; 8]).unwrap().is_empty());
+        assert!(source
+            .witness(&Pubkey::new_from_array(addr))
+            .unwrap()
+            .is_none());
     }
 
     #[test]

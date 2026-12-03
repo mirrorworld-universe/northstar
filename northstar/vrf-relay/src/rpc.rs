@@ -78,11 +78,16 @@ impl Rpc {
             matches!(url.scheme(), "https" | "http"),
             "RPC requires HTTP(S)"
         );
-        let client = Client::builder()
+        let builder = Client::builder()
             .timeout(Duration::from_secs(20))
             .connect_timeout(Duration::from_secs(5))
-            .redirect(reqwest::redirect::Policy::none())
-            .build()?;
+            .redirect(reqwest::redirect::Policy::none());
+        let client = if crate::request_signer::loopback_url(&url) {
+            builder.no_proxy()
+        } else {
+            builder
+        }
+        .build()?;
         Ok(Self {
             client,
             url: url.to_string(),

@@ -687,13 +687,19 @@ impl EphemeralTransactionClient {
                 if store.sealed().is_some() {
                     return Ok(true);
                 }
-                if store.unsealed().is_empty() {
+                let batch = store.next_checkpoint_transitions();
+                let Some(last) = batch.last() else {
                     return Ok(false);
-                }
+                };
+                let slot = if batch.len() == store.unsealed().len() {
+                    self.bank().slot()
+                } else {
+                    last.er_slot
+                };
                 let artifact = crate::checkpoint_v2::build_checkpoint_artifact_v2(
                     store.accepted_state(),
-                    self.bank().slot(),
-                    store.unsealed(),
+                    slot,
+                    batch,
                 )
                 .map_err(std::io::Error::other)?;
                 let (checkpoint, _) = northstar_portal::find_checkpoint_pda(
@@ -1172,9 +1178,10 @@ impl EphemeralTransactionClient {
             return;
         }
         let bank = self.bank();
-        let capacity_blocked = self
-            .lineage_store_v2()
-            .is_some_and(|store| txs.len() > store.lock().unwrap().admission_capacity(bank.slot()));
+        let capacity_blocked = self.lineage_store_v2().is_some_and(|store| {
+            txs.len() > crate::checkpoint_v2::MAX_CHECKPOINT_TRANSITIONS_V2
+                || txs.len() > store.lock().unwrap().admission_capacity(bank.slot())
+        });
         if (ingress.is_none() && self.checkpoint_awaits_settlement()) || capacity_blocked {
             warn!("ER transaction rejected: canonical checkpoint awaits settlement");
             return;
@@ -2228,6 +2235,29 @@ impl NotifyKeyUpdate for EphemeralTransactionClient {
 }
 
 impl solana_rpc::rpc::ErTxExecutor for EphemeralTransactionClient {
+    fn checkpoint_admission(&self) -> Option<solana_rpc::northstar::ErAdmissionStatus> {
+        let _bank_operation_guard = self.bank_operation_lock.lock().unwrap();
+        let session = (*self.session_pda.read().unwrap())?;
+        let bank_slot = self.bank().slot();
+        let ready = self.active.load(Ordering::Relaxed)
+            && self.pending_ingress_v2.load(Ordering::Acquire) == 0
+            && self.l1_delegation_context.read().unwrap().is_some();
+        let store = self.lineage_store_v2()?;
+        let store = store.lock().unwrap();
+        let remaining_transitions = if ready {
+            store.admission_capacity(bank_slot)
+        } else {
+            0
+        };
+        Some(solana_rpc::northstar::ErAdmissionStatus {
+            session: session.to_string(),
+            bank_slot,
+            accepted_er_slot: store.accepted_head().map(|head| head.er_slot),
+            sealed_er_slot: store.sealed().map(|head| head.er_slot),
+            remaining_transitions,
+        })
+    }
+
     fn prepare_preflight(
         &self,
         transaction: &VersionedTransaction,
