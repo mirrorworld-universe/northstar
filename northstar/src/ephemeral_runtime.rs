@@ -164,6 +164,14 @@ impl ErStateDiff {
     }
 }
 
+#[cfg(feature = "checkpoint-continuity-v2")]
+pub(crate) struct SealedSettlementInputs {
+    pub(crate) er_slot: Slot,
+    pub(crate) diff: ErStateDiff,
+    pub(crate) delegated: HashSet<Pubkey>,
+    pub(crate) receipts: Vec<ReceiptBalanceSettlement>,
+}
+
 pub struct EphemeralRuntime {
     bank_forks: Arc<RwLock<BankForks>>,
     /// Serializes ER bank mutations with slot advancement and tx execution.
@@ -2087,20 +2095,78 @@ impl EphemeralRuntime {
     /// affect the accumulator.
     pub fn state_diff_from_l1(&self) -> ErStateDiff {
         let delegated_accounts = self.delegated_accounts.read().unwrap().clone();
-        let mut overlay_accounts = self
+        let accounts = self
             .er_account_overlay
             .read()
             .unwrap()
             .iter()
-            .filter(|(pubkey, _)| *pubkey != &crate::WITHDRAWAL_SINK)
             .map(|(pubkey, account)| (*pubkey, account.clone()))
-            .collect::<Vec<_>>();
-        overlay_accounts.sort_by_key(|(pubkey, _)| pubkey.to_bytes());
+            .collect();
+        self.diff_accounts(accounts, &delegated_accounts)
+    }
 
-        let diff_accounts = overlay_accounts
+    #[cfg(feature = "checkpoint-continuity-v2")]
+    pub(crate) fn sealed_settlement_inputs(
+        &self,
+        session: Pubkey,
+    ) -> std::io::Result<Option<SealedSettlementInputs>> {
+        let Some(store) = self.lineage_store_v2() else {
+            return Ok(None);
+        };
+        let (er_slot, state) = {
+            let store = store.lock().unwrap();
+            let Some(sealed) = store.sealed() else {
+                return Ok(None);
+            };
+            let state = store
+                .sealed_state()?
+                .ok_or_else(|| std::io::Error::other("sealed state missing"))?;
+            (sealed.er_slot, state)
+        };
+        let mut delegated = HashSet::new();
+        let accounts: Vec<_> = state
+            .accounts()
+            .iter()
+            .map(|(address, value)| {
+                let key = Pubkey::new_from_array(*address);
+                if matches!(
+                    state.origin(*address),
+                    Some(crate::continuity_v2::AccountOriginV2::Delegated { .. })
+                ) {
+                    delegated.insert(key);
+                }
+                (key, value.to_account())
+            })
+            .collect();
+        let receipts = {
+            let _guard = self.bank_operation_lock.lock().unwrap();
+            self.receipt_balances_for(
+                session,
+                &delegated,
+                accounts.iter().map(|(k, a)| (k, a)),
+                Some(er_slot),
+            )
+        };
+        let diff = self.diff_accounts(accounts, &delegated);
+        Ok(Some(SealedSettlementInputs {
+            er_slot,
+            diff,
+            delegated,
+            receipts,
+        }))
+    }
+
+    fn diff_accounts(
+        &self,
+        mut accounts: Vec<(Pubkey, AccountSharedData)>,
+        delegated_accounts: &HashSet<Pubkey>,
+    ) -> ErStateDiff {
+        accounts.sort_by_key(|(pubkey, _)| pubkey.to_bytes());
+        let diff_accounts = accounts
             .into_iter()
+            .filter(|(key, _)| *key != crate::WITHDRAWAL_SINK)
             .filter_map(|(pubkey, er_account)| {
-                let l1_account = self.l1_account_for_state_diff(&pubkey, &delegated_accounts);
+                let l1_account = self.l1_account_for_state_diff(&pubkey, delegated_accounts);
                 let l1_lt_hash = l1_account
                     .as_ref()
                     .map(|account| AccountsDb::lt_hash_account(account, &pubkey).0)
@@ -2170,8 +2236,17 @@ impl EphemeralRuntime {
         let _bank_operation_guard = self.bank_operation_lock.lock().unwrap();
         let delegated_accounts = self.delegated_accounts.read().unwrap().clone();
         let overlay = self.er_account_overlay.read().unwrap();
-        let receipts = overlay
-            .iter()
+        self.receipt_balances_for(session_pda, &delegated_accounts, overlay.iter(), None)
+    }
+
+    fn receipt_balances_for<'a>(
+        &self,
+        session_pda: Pubkey,
+        delegated_accounts: &HashSet<Pubkey>,
+        accounts: impl Iterator<Item = (&'a Pubkey, &'a AccountSharedData)>,
+        through_er_slot: Option<Slot>,
+    ) -> Vec<ReceiptBalanceSettlement> {
+        let receipts = accounts
             .filter(|(er_source, account)| {
                 !delegated_accounts.contains(er_source)
                     && account.owner() == &solana_sdk_ids::system_program::id()
@@ -2215,10 +2290,11 @@ impl EphemeralRuntime {
                 .then_with(|| a.l1_recipient.to_bytes().cmp(&b.l1_recipient.to_bytes()))
         });
         payout_events_guard.retain(|event| {
-            receipt_withdrawn
-                .get(&event.er_source)
-                .map(|withdrawn| event.cumulative_withdrawn > *withdrawn)
-                .unwrap_or(true)
+            through_er_slot.is_some_and(|slot| event.er_slot > slot)
+                || receipt_withdrawn
+                    .get(&event.er_source)
+                    .map(|withdrawn| event.cumulative_withdrawn > *withdrawn)
+                    .unwrap_or(true)
         });
         if payout_events_guard.len() > MAX_WITHDRAWAL_PAYOUT_EVENTS {
             warn!(
@@ -2229,7 +2305,11 @@ impl EphemeralRuntime {
             );
             self.active.store(false, Ordering::Relaxed);
         }
-        let payout_events = payout_events_guard.clone();
+        let payout_events: Vec<_> = payout_events_guard
+            .iter()
+            .filter(|event| through_er_slot.is_none_or(|slot| event.er_slot <= slot))
+            .cloned()
+            .collect();
         drop(payout_events_guard);
 
         let mut receipt_balances = Vec::new();

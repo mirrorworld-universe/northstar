@@ -200,6 +200,81 @@ fn regression_v2_retains_successor_while_only_accepting_sealed_prefix() {
 }
 
 #[test]
+fn multiple_successor_batches_survive_restart_and_settle_in_order() {
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("state");
+    let mut store =
+        CheckpointLineageStoreV2::open(&directory, identity(), None, StartupModeV2::InitializeNew)
+            .unwrap();
+    store
+        .append(transition(&store.working_state().unwrap()))
+        .unwrap();
+    let first = build_checkpoint_artifact_v2(store.accepted_state(), 1, store.unsealed()).unwrap();
+    store
+        .seal([70; 32], 1, borsh::to_vec(&first).unwrap())
+        .unwrap();
+    let mut plan = crate::settlement::SettlementPlan {
+        er_slot: 1,
+        checksum: [0; 32],
+        chunks: vec![],
+        owner_changes: vec![],
+        lamport_changes: vec![],
+        receipt_balances: vec![],
+        token_withdrawals: vec![],
+        unsupported_changes: vec![],
+    };
+    plan.checksum = plan.recomputed_checksum();
+    store.bind_settlement_plan(&plan).unwrap();
+    for _ in 0..MAX_QUEUED_TRANSITIONS_V2 {
+        let next = transition(&store.working_state().unwrap());
+        store
+            .append(next)
+            .expect("bounded successor backlog must not wait for the first L1 checkpoint");
+    }
+    let working = store.working_state().unwrap();
+    assert_eq!(
+        store.append(transition(&working)).unwrap_err().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    assert_eq!(store.unsealed().len(), MAX_QUEUED_TRANSITIONS_V2);
+    let head = L1CheckpointHeadV2 {
+        checkpoint: [70; 32],
+        er_slot: 1,
+        state_root: first.checkpoint.new_state_root,
+        checkpoint_hash: first.binding_hash().unwrap(),
+    };
+    drop(store);
+    let mut store = CheckpointLineageStoreV2::open(
+        &directory,
+        identity(),
+        Some(head.clone()),
+        StartupModeV2::Resume,
+    )
+    .unwrap();
+    assert_eq!(store.working_state().unwrap(), working);
+    assert_eq!(store.settlement_plan().unwrap(), Some(plan));
+    store.record_settled(&head).unwrap();
+    let prefix = &store.unsealed()[..MAX_CHECKPOINT_TRANSITIONS_V2];
+    let slot = prefix.last().unwrap().er_slot;
+    let second = build_checkpoint_artifact_v2(store.accepted_state(), slot, prefix).unwrap();
+    assert_eq!(second.pre, first.post);
+    store
+        .seal([71; 32], slot, borsh::to_vec(&second).unwrap())
+        .unwrap();
+    assert_eq!(
+        store.unsealed().len(),
+        MAX_QUEUED_TRANSITIONS_V2 - MAX_CHECKPOINT_TRANSITIONS_V2
+    );
+    assert_eq!(
+        store.sealed_state().unwrap().unwrap().opening().unwrap(),
+        second.post
+    );
+    assert_ne!(store.sealed_state().unwrap().unwrap(), working);
+    assert_eq!(store.working_state().unwrap(), working);
+    assert_eq!(store.admission_capacity(slot + 2), 0);
+}
+
+#[test]
 fn regression_lineage_store_v2_plan_persistence_failure_prevents_publication() {
     let root = tempfile::tempdir().unwrap();
     let directory = root.path().join("state");
