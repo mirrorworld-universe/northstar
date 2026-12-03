@@ -3,7 +3,7 @@
 
 use {
     crate::{
-        checkpoint_v2::{build_checkpoint_artifact_v2, MAX_CHECKPOINT_TRANSITIONS_V2},
+        checkpoint_v2::{build_checkpoint_artifact_with_state_v2, MAX_CHECKPOINT_TRANSITIONS_V2},
         continuity_v2::{hash_parts, CommittedStateV2, RecordedTransitionV2, TransitionPayloadV2},
     },
     borsh::{BorshDeserialize, BorshSerialize},
@@ -104,10 +104,9 @@ impl LineageCapsuleV2 {
             let last = batch
                 .last()
                 .ok_or_else(|| invalid("one ER slot exceeds the checkpoint transition limit"))?;
-            build_checkpoint_artifact_v2(&state, last.er_slot, batch).map_err(invalid)?;
-            for transition in batch {
-                transition.apply(&mut state).map_err(invalid)?;
-            }
+            state = build_checkpoint_artifact_with_state_v2(&state, last.er_slot, batch)
+                .map_err(invalid)?
+                .1;
             queued = rest;
         }
         if let Some(head) = &self.accepted_head {
@@ -214,6 +213,7 @@ impl Drop for LineageFileLock {
 pub struct CheckpointLineageStoreV2 {
     directory: PathBuf,
     capsule: LineageCapsuleV2,
+    working_state: CommittedStateV2,
     poisoned: bool,
     _lock: LineageFileLock,
 }
@@ -288,7 +288,6 @@ impl CheckpointLineageStoreV2 {
             if borsh::to_vec(&capsule).map_err(invalid)? != payload {
                 return Err(invalid("noncanonical lineage capsule"));
             }
-            capsule.working_state()?;
             capsule
         } else if established || has_snapshot || onchain_head.is_some() {
             return Err(invalid("established lineage state is missing"));
@@ -303,9 +302,11 @@ impl CheckpointLineageStoreV2 {
                 processed_transactions: std::collections::BTreeMap::new(),
             }
         };
+        let working_state = capsule.working_state()?;
         let mut store = Self {
             directory: directory.to_path_buf(),
             capsule,
+            working_state,
             poisoned: false,
             _lock: lock,
         };
@@ -404,7 +405,12 @@ impl CheckpointLineageStoreV2 {
     }
 
     pub fn working_state(&self) -> io::Result<CommittedStateV2> {
-        self.capsule.working_state()
+        Ok(self.working_state.clone())
+    }
+
+    #[cfg(feature = "vrf-relay")]
+    pub(crate) fn working_state_ref(&self) -> &CommittedStateV2 {
+        &self.working_state
     }
     pub fn sealed(&self) -> Option<&SealedCheckpointV2> {
         self.capsule.sealed.as_ref()
@@ -677,12 +683,13 @@ impl CheckpointLineageStoreV2 {
             .sequence
             .checked_add(1)
             .ok_or_else(|| invalid("lineage sequence exhausted"))?;
-        next.working_state()?;
+        let working_state = next.working_state()?;
         if let Err(error) = self.install(&next) {
             self.poisoned = true;
             return Err(error);
         }
         self.capsule = next;
+        self.working_state = working_state;
         Ok(())
     }
 

@@ -448,6 +448,7 @@ impl EphemeralRuntime {
         );
         *optimistically_confirmed_bank.write().unwrap() =
             OptimisticallyConfirmedBank { bank: frozen_bank };
+        er_history_store.notify_confirmed_slot_published(frozen_slot);
 
         if let Some(subs) = rpc_subscriptions {
             subs.notify_slot(next_bank_slot, frozen_slot, next_bank_slot);

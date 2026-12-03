@@ -88,6 +88,7 @@ pub trait ErHistoryObserver: Send + Sync {
         index: u32,
     );
     fn slot_finalized(&self, bank: &Bank, transaction_count: u64);
+    fn confirmed_slot_published(&self, _slot: u64) {}
 }
 
 pub struct ErHistoryStore {
@@ -256,6 +257,12 @@ impl ErHistoryStore {
         drop(inner);
         if notify && let Some(observer) = self.observer.read().unwrap().clone() {
             observer.slot_finalized(bank, transaction_count);
+        }
+    }
+
+    pub fn notify_confirmed_slot_published(&self, slot: u64) {
+        if let Some(observer) = self.observer.read().unwrap().clone() {
+            observer.confirmed_slot_published(slot);
         }
     }
 

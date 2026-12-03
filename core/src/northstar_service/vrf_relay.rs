@@ -17,7 +17,7 @@ use {
         path::Path,
         sync::{
             Arc,
-            atomic::{AtomicBool, Ordering},
+            atomic::{AtomicBool, AtomicU64, Ordering},
         },
         thread::{self, JoinHandle},
         time::Duration,
@@ -43,6 +43,11 @@ impl ErHistoryObserver for Fanout {
             observer.slot_finalized(bank, count);
         }
     }
+    fn confirmed_slot_published(&self, slot: u64) {
+        for observer in &self.0 {
+            observer.confirmed_slot_published(slot);
+        }
+    }
 }
 
 pub(super) fn combined(
@@ -56,7 +61,19 @@ pub(super) fn combined(
     }
 }
 
-struct WakeObserver(crossbeam_channel::Sender<()>);
+struct WakeObserver {
+    sender: crossbeam_channel::Sender<()>,
+    due: AtomicU64,
+}
+
+impl WakeObserver {
+    fn new(sender: crossbeam_channel::Sender<()>) -> Self {
+        Self {
+            sender,
+            due: AtomicU64::new(0),
+        }
+    }
+}
 impl ErHistoryObserver for WakeObserver {
     fn transaction_recorded(
         &self,
@@ -65,8 +82,27 @@ impl ErHistoryObserver for WakeObserver {
         _index: u32,
     ) {
     }
-    fn slot_finalized(&self, _bank: &Bank, _count: u64) {
-        let _ = self.0.try_send(());
+    fn slot_finalized(&self, bank: &Bank, count: u64) {
+        if count != 0 {
+            // Signer eligibility starts after the request slot, not when its history freezes.
+            self.due
+                .fetch_max(bank.slot().saturating_add(1), Ordering::Relaxed);
+        }
+    }
+    fn confirmed_slot_published(&self, slot: u64) {
+        let mut due = self.due.load(Ordering::Relaxed);
+        while due != 0 && slot >= due {
+            match self
+                .due
+                .compare_exchange(due, 0, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => {
+                    let _ = self.sender.try_send(());
+                    return;
+                }
+                Err(actual) => due = actual,
+            }
+        }
     }
 }
 
@@ -105,7 +141,7 @@ impl Bootstrap {
         }))
     }
     pub(super) fn observer(&self) -> Arc<dyn ErHistoryObserver> {
-        Arc::new(WakeObserver(self.wake.clone()))
+        Arc::new(WakeObserver::new(self.wake.clone()))
     }
     pub(super) fn start_when_ready(
         pending: &mut Option<Self>,
@@ -373,7 +409,7 @@ mod tests {
         let count = Arc::new(AtomicUsize::new(0));
         let observer = combined(
             Some(Arc::new(Counter(count.clone()))),
-            Some(Arc::new(WakeObserver(sender))),
+            Some(Arc::new(WakeObserver::new(sender))),
         )
         .unwrap();
         let genesis = solana_runtime::genesis_utils::create_genesis_config(1).genesis_config;
@@ -381,6 +417,18 @@ mod tests {
         observer.slot_finalized(&bank, 1);
         observer.slot_finalized(&bank, 1);
         assert_eq!(count.load(Ordering::Relaxed), 2);
+        observer.confirmed_slot_published(bank.slot());
+        assert!(
+            receiver.is_empty(),
+            "the request slot is not yet eligible for signing"
+        );
+        observer.confirmed_slot_published(bank.slot() + 1);
         assert_eq!(receiver.len(), 1);
+        receiver.try_recv().unwrap();
+        observer.confirmed_slot_published(bank.slot() + 2);
+        assert!(
+            receiver.is_empty(),
+            "empty slots must not keep waking the relay"
+        );
     }
 }
