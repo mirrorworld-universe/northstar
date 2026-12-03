@@ -529,7 +529,8 @@ def admit(upgrade,profile,previous,before,carried):
                 and value['coordinator_before']['sha256']==previous['configuration']['worker']['coordinator_programdata_sha256'],
                 'retained VRF original service or policy differs')
     source_lock=json.loads((Path(__file__).resolve().parents[2]/'northstar/vrf-relay/source-lock.json').read_text())
-    require((mode['source_revision'] if mode else value['relay_source_revision'])==source_lock['revision'],'retained VRF relay source differs')
+    source = mode.get('relay_source_revision', mode['source_revision']) if mode else value['relay_source_revision']
+    require(source==source_lock['revision'],'retained VRF relay source differs')
     upgrade.ops.execute(['git','merge-base','--is-ancestor',value['target_native_revision'],upgrade.args.revision])
     program=upgrade.ops.upstream.account(worker['coordinator'])
     view=value['coordinator_after']

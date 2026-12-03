@@ -58,8 +58,9 @@ def validate(profile, identity, genesis, l1_rpc, er_rpc):
     require(confirmed(profile) == ('confirmed_signer' in profile), 'confirmed relay requires a reviewed signer installation')
     if confirmed(profile):
         signer_review = profile['confirmed_signer']
-        require(isinstance(signer_review,dict) and set(signer_review)==CONFIRMED_FIELDS
-                and re.fullmatch('[0-9a-f]{40}',signer_review.get('source_revision',''))
+        require(isinstance(signer_review,dict) and set(signer_review) in (CONFIRMED_FIELDS,CONFIRMED_FIELDS|{'relay_source_revision'})
+                and all(isinstance(signer_review.get(k),str) and re.fullmatch('[0-9a-f]{40}',signer_review[k])
+                        for k in ('source_revision','relay_source_revision') if k in signer_review)
                 and all(re.fullmatch('[0-9a-f]{64}',signer_review.get(k,'')) for k in ('binary_sha256','unit_sha256'))
                 and type(signer_review['pid']) is int and signer_review['pid']>0
                 and er_rpc=='http://127.0.0.1:8910','confirmed signer installation binding differs')
@@ -117,6 +118,12 @@ def validate(profile, identity, genesis, l1_rpc, er_rpc):
 
 def retained_transition(previous,profile):
     if previous==profile:return True
+    if confirmed(profile) and previous is not None and confirmed(previous):
+        review = profile['confirmed_signer']
+        require('relay_source_revision' in review and profile==previous | {
+            'confirmed_signer':previous['confirmed_signer'] | {'relay_source_revision':review['relay_source_revision']}},
+            'confirmed relay source update changed the retained signer binding')
+        return False
     if confirmed(profile) or (previous is not None and confirmed(previous)):
         require(confirmed(profile) and previous is not None and not confirmed(previous)
                 and previous==settled_projection(profile), 'confirmed cutover can only change the signing mode')
