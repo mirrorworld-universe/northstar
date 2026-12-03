@@ -16,7 +16,7 @@ all-features = true
 rustdoc-args = ["--cfg=docsrs"]
 
 [features]
-vrf-relay = ["northstar/vrf-relay", "dep:northstar-vrf-relay", "dep:serde_json"]
+vrf-relay = ["northstar/vrf-relay", "dep:northstar-vrf-relay"]
 # Sonic: Explicit opt-in; default validators do not link the proof coordinator.
 proof-coordinator = ["northstar/proof-coordinator"]
 proof-coordinator-test-hooks = ["proof-coordinator", "northstar/proof-coordinator-test-hooks"]
@@ -190,7 +190,7 @@ wincode = { workspace = true }
 
 northstar = { workspace = true }
 northstar-vrf-relay = { workspace = true, optional = true }
-serde_json = { workspace = true, optional = true }
+serde_json = { workspace = true }
 # Northstar: Portal state decoding for settlement retry/confirmation tracking.
 northstar-portal = { workspace = true }
 
@@ -206,7 +206,6 @@ bencher = { workspace = true }
 bitvec = { workspace = true }
 criterion = { workspace = true }
 serial_test = { workspace = true }
-serde_json = { workspace = true }
 borsh = { workspace = true }
 solana-account = { workspace = true, features = ["wincode"] }
 solana-bpf-loader-program = { path = "../programs/bpf_loader", default-features = false, features = ["agave-unstable-api", "svm-internal"] }
