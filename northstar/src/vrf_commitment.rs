@@ -177,10 +177,11 @@ impl VrfCommitmentSource {
             return Ok(Vec::new());
         }
         // The live lineage enumerates candidates only. The signer rereads the account at ER confirmed.
-        let working = include_successor
-            .then(|| store.working_state())
-            .transpose()?;
-        let state = working.as_ref().unwrap_or_else(|| store.accepted_state());
+        let state = if include_successor {
+            store.working_state_ref()
+        } else {
+            store.accepted_state()
+        };
         Ok(state
             .accounts()
             .iter()
