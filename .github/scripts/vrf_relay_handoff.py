@@ -508,7 +508,10 @@ def qualified_recovery_signer_pid(upgrade,value,profile,checked,carried):
 
 def admit(upgrade,profile,previous,before,carried):
     from native_upgrade import service_spec
-    from vrf_relay_profile import JOURNAL, configuration_hash
+    from vrf_relay_profile import JOURNAL, confirmed, configuration_hash, settled_projection
+    mode = profile.get('confirmed_signer') if confirmed(profile) else None
+    if mode:
+        profile = settled_projection(profile)
     value=read_receipt(profile['retained_upgrade_receipt_sha256'])
     checked=verify_controls(value,profile)
     verify_native_base(upgrade,value)
@@ -521,12 +524,12 @@ def admit(upgrade,profile,previous,before,carried):
     require(all(value['identity'].get(name)==upgrade.base_plan['programs'][name] for name in ('portal','token_bridge'))
             and value['identity'].get('validator')==upgrade.base_plan['validator']
             and value['identity'].get('profile')==upgrade.base_plan['profile'],'retained VRF context changed')
-    if not carried:
+    if not carried and not mode:
         require(value['native_before']==service_spec(before) and value['old_configuration_sha256']==configuration_hash(previous)
                 and value['coordinator_before']['sha256']==previous['configuration']['worker']['coordinator_programdata_sha256'],
                 'retained VRF original service or policy differs')
     source_lock=json.loads((Path(__file__).resolve().parents[2]/'northstar/vrf-relay/source-lock.json').read_text())
-    require(value['relay_source_revision']==source_lock['revision'],'retained VRF relay source differs')
+    require((mode['source_revision'] if mode else value['relay_source_revision'])==source_lock['revision'],'retained VRF relay source differs')
     upgrade.ops.execute(['git','merge-base','--is-ancestor',value['target_native_revision'],upgrade.args.revision])
     program=upgrade.ops.upstream.account(worker['coordinator'])
     view=value['coordinator_after']
@@ -551,10 +554,11 @@ def admit(upgrade,profile,previous,before,carried):
             and tuple(int.from_bytes(raw[offset+index:offset+index+2],'little') for index in (0,2,4))==(24_000,24_000,65_535)
             and int.from_bytes(raw[offset+6:offset+10],'little')==config['max_callback_compute'],
             'retained Coordinator live deadline budget differs')
-    binary=SIGNER_CURRENT.parent/value['source_revision']/'vrf-request-signer'
-    expected={binary:value['signer']['binary_sha256'],SIGNER_CONFIG:value['signer']['configuration_sha256'],SIGNER_UNIT:value['signer']['unit_sha256']}
-    expected.update({ADMISSIONS:None if carried else value['signer']['admissions_sha256'],
-                     JOURNAL/'public-state.json':None if carried else value['relay_journal_sha256']})
+    installed = mode or (value['signer'] | {'source_revision':value['source_revision']})
+    binary=SIGNER_CURRENT.parent/installed['source_revision']/'vrf-request-signer'
+    expected={binary:installed['binary_sha256'],SIGNER_CONFIG:value['signer']['configuration_sha256'],SIGNER_UNIT:installed['unit_sha256']}
+    expected.update({ADMISSIONS:None if carried or mode else value['signer']['admissions_sha256'],
+                     JOURNAL/'public-state.json':None if carried or mode else value['relay_journal_sha256']})
     observed=upgrade.inspect(list(expected))
     for path,digest in expected.items():
         metadata=observed[str(path)]
@@ -571,9 +575,11 @@ def admit(upgrade,profile,previous,before,carried):
     raw=upgrade.ops.execute(['systemctl','show','--property=MainPID,ExecStart,FragmentPath,DropInPaths',SIGNER])
     properties=dict(line.split('=',1) for line in raw.splitlines() if '=' in line)
     commands=re.findall(r'argv\[\]=([^;]*);',properties.get('ExecStart',''))
-    expected_pid=qualified_recovery_signer_pid(upgrade,value,profile,checked,carried)
+    expected_pid=mode['pid'] if mode else qualified_recovery_signer_pid(upgrade,value,profile,checked,carried)
+    expected_command=[str(SIGNER_CURRENT/'vrf-request-signer'),'--config',str(SIGNER_CONFIG)]
+    if mode: expected_command+=['--confirmed-er-rpc',worker['rpc_url']]
     require(properties.get('MainPID')==str(expected_pid) and properties.get('FragmentPath')==str(SIGNER_UNIT)
             and properties.get('DropInPaths')=='' and len(commands)==1
-            and shlex.split(commands[0])==[str(SIGNER_CURRENT/'vrf-request-signer'),'--config',str(SIGNER_CONFIG)],
+            and shlex.split(commands[0])==expected_command,
             'retained signer effective service differs')
     upgrade.program_floor=max(upgrade.program_floor,view['deployment_slot'])
