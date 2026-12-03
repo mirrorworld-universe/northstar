@@ -1,6 +1,6 @@
 use {
     super::*,
-    crate::continuity_v2::TransitionPayloadV2,
+    crate::{checkpoint_v2::build_checkpoint_artifact_v2, continuity_v2::TransitionPayloadV2},
     northstar_zk_types::continuity::{IngressPayloadV2, IngressRecordV2},
 };
 

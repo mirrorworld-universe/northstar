@@ -290,6 +290,9 @@ impl SlotAdvancer {
             *optimistically_confirmed_bank.write().unwrap() = OptimisticallyConfirmedBank {
                 bank: frozen_bank.clone(),
             };
+            if let Some(history) = &er_history_store {
+                history.notify_confirmed_slot_published(current_bank_slot);
+            }
 
             drop(removed_banks); // Release outside the bank locks; outstanding RPC reads retain their bank.
 
