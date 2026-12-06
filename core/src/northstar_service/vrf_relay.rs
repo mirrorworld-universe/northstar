@@ -16,7 +16,7 @@ use {
         os::unix::fs::{DirBuilderExt, PermissionsExt},
         path::Path,
         sync::{
-            Arc,
+            Arc, Mutex,
             atomic::{AtomicBool, Ordering},
         },
         thread::{self, JoinHandle},
@@ -43,6 +43,11 @@ impl ErHistoryObserver for Fanout {
             observer.slot_finalized(bank, count);
         }
     }
+    fn confirmed_slot_published(&self, slot: u64) {
+        for observer in &self.0 {
+            observer.confirmed_slot_published(slot);
+        }
+    }
 }
 
 pub(super) fn combined(
@@ -56,7 +61,19 @@ pub(super) fn combined(
     }
 }
 
-struct WakeObserver(crossbeam_channel::Sender<()>);
+struct WakeObserver {
+    sender: crossbeam_channel::Sender<()>,
+    pending: Mutex<Option<(u64, u64)>>,
+}
+
+impl WakeObserver {
+    fn new(sender: crossbeam_channel::Sender<()>) -> Self {
+        Self {
+            sender,
+            pending: Mutex::new(None),
+        }
+    }
+}
 impl ErHistoryObserver for WakeObserver {
     fn transaction_recorded(
         &self,
@@ -65,8 +82,25 @@ impl ErHistoryObserver for WakeObserver {
         _index: u32,
     ) {
     }
-    fn slot_finalized(&self, _bank: &Bank, _count: u64) {
-        let _ = self.0.try_send(());
+    fn slot_finalized(&self, bank: &Bank, count: u64) {
+        if count != 0 {
+            // Signer eligibility starts after the request slot, not when its history freezes.
+            let due = bank.slot().saturating_add(1);
+            let mut pending = self.pending.lock().unwrap();
+            *pending =
+                Some(pending.map_or((due, due), |(first, last)| (first.min(due), last.max(due))));
+        }
+    }
+    fn confirmed_slot_published(&self, slot: u64) {
+        let mut pending = self.pending.lock().unwrap();
+        if let Some((first, last)) = *pending
+            && slot >= first
+        {
+            // Wake the eligible prefix without losing a request from the slot just published.
+            *pending = (slot < last).then_some((last, last));
+            drop(pending);
+            let _ = self.sender.try_send(());
+        }
     }
 }
 
@@ -105,7 +139,7 @@ impl Bootstrap {
         }))
     }
     pub(super) fn observer(&self) -> Arc<dyn ErHistoryObserver> {
-        Arc::new(WakeObserver(self.wake.clone()))
+        Arc::new(WakeObserver::new(self.wake.clone()))
     }
     pub(super) fn start_when_ready(
         pending: &mut Option<Self>,
@@ -149,6 +183,7 @@ impl Bootstrap {
         let source = Arc::new(Source {
             source,
             coordinator: worker.coordinator,
+            confirmed: self.config.version == 2,
         });
         let stop = Arc::new(AtomicBool::new(false));
         let thread_stop = stop.clone();
@@ -207,13 +242,18 @@ impl Bootstrap {
 struct Source {
     source: VrfCommitmentSource,
     coordinator: solana_pubkey::Pubkey,
+    confirmed: bool,
 }
 impl CommitmentSource for Source {
     fn candidates(&self) -> Result<Vec<solana_pubkey::Pubkey>> {
-        Ok(self.source.candidates(
-            &self.coordinator,
-            &northstar_vrf_relay::accounts::discriminator("account", "RequestAccount"),
-        )?)
+        let discriminator =
+            northstar_vrf_relay::accounts::discriminator("account", "RequestAccount");
+        Ok(if self.confirmed {
+            self.source
+                .confirmed_candidates(&self.coordinator, &discriminator)?
+        } else {
+            self.source.candidates(&self.coordinator, &discriminator)?
+        })
     }
     fn witness(
         &self,
@@ -285,7 +325,7 @@ impl Drop for Service {
 mod tests {
     use {
         super::*, northstar_vrf_relay::remote_prover::RelaySettings, serde_json::json,
-        solana_pubkey::Pubkey,
+        solana_leader_schedule::SlotLeader, solana_pubkey::Pubkey,
     };
 
     fn config() -> RelaySettings {
@@ -367,7 +407,7 @@ mod tests {
         let count = Arc::new(AtomicUsize::new(0));
         let observer = combined(
             Some(Arc::new(Counter(count.clone()))),
-            Some(Arc::new(WakeObserver(sender))),
+            Some(Arc::new(WakeObserver::new(sender))),
         )
         .unwrap();
         let genesis = solana_runtime::genesis_utils::create_genesis_config(1).genesis_config;
@@ -375,6 +415,38 @@ mod tests {
         observer.slot_finalized(&bank, 1);
         observer.slot_finalized(&bank, 1);
         assert_eq!(count.load(Ordering::Relaxed), 2);
+        observer.confirmed_slot_published(bank.slot());
+        assert!(
+            receiver.is_empty(),
+            "the request slot is not yet eligible for signing"
+        );
+        observer.confirmed_slot_published(bank.slot() + 1);
         assert_eq!(receiver.len(), 1);
+        receiver.try_recv().unwrap();
+        observer.confirmed_slot_published(bank.slot() + 2);
+        assert!(
+            receiver.is_empty(),
+            "empty slots must not keep waking the relay"
+        );
+    }
+
+    #[test]
+    fn guard_consecutive_occupied_slots_do_not_postpone_eligible_work() {
+        let (sender, receiver) = crossbeam_channel::bounded(1);
+        let observer = WakeObserver::new(sender);
+        let genesis = solana_runtime::genesis_utils::create_genesis_config(1).genesis_config;
+        let first = Arc::new(Bank::new_for_tests(&genesis));
+        let second = Bank::new_from_parent(first.clone(), SlotLeader::default(), first.slot() + 1);
+        observer.slot_finalized(&first, 1);
+        observer.confirmed_slot_published(first.slot());
+        observer.slot_finalized(&second, 1);
+        observer.confirmed_slot_published(second.slot());
+        receiver
+            .try_recv()
+            .expect("earlier request is eligible even when the next slot has work");
+        observer.confirmed_slot_published(second.slot() + 1);
+        receiver
+            .try_recv()
+            .expect("the newer request still gets its own wake");
     }
 }

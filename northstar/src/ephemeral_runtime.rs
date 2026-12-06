@@ -22,7 +22,7 @@ use {
     solana_account::{
         state_traits::StateMutWincode, AccountSharedData, ReadableAccount, WritableAccount,
     },
-    solana_accounts_db::{accounts_db::AccountsDb, bank_id::BankId},
+    solana_accounts_db::accounts_db::AccountsDb,
     solana_clock::Slot,
     solana_gossip::cluster_info::ClusterInfo,
     solana_instruction::{AccountMeta, Instruction},
@@ -71,13 +71,18 @@ use {
     tokio::runtime::Runtime as TokioRuntime,
 };
 
-// Sonic: ER banks inherit the L1 drop callback from their parent, which would flood
-// the L1 pruned-bank queue on ER teardown. ER slots are purged explicitly instead.
+// A removed ER bank may still serve a frozen RPC snapshot. Reclaim its own
+// unrooted cache only at last drop, without touching the shared L1 prune queue.
 #[derive(Debug, Clone)]
-struct NoopDropCallback;
+struct ErBankDropCallback;
 
-impl DropCallback for NoopDropCallback {
-    fn callback(&self, _bank: &Bank) {}
+impl DropCallback for ErBankDropCallback {
+    fn callback(&self, bank: &Bank) {
+        bank.rc
+            .accounts
+            .accounts_db
+            .purge_dropped_ephemeral_bank(bank.bank_id());
+    }
 
     fn clone_box(&self) -> Box<dyn DropCallback + Send + Sync> {
         Box::new(self.clone())
@@ -129,11 +134,6 @@ static REANCHOR_AFTER_BANK_FORKS_REPLACE_HOOK: Mutex<Option<(Pubkey, Box<dyn FnM
 static RESET_AFTER_BANK_FORKS_REPLACE_HOOK: Mutex<Option<(Pubkey, Box<dyn FnMut() + Send>)>> =
     Mutex::new(None);
 
-struct RetiredBankForks {
-    bank_forks: BankForks,
-    purge_slots: Vec<(Slot, BankId)>,
-}
-
 #[derive(Debug, Clone, Copy)]
 struct PendingUndelegation {
     request_pda: Pubkey,
@@ -162,6 +162,14 @@ impl ErStateDiff {
     pub fn checksum(&self) -> Checksum {
         self.lt_hash.checksum()
     }
+}
+
+#[cfg(feature = "checkpoint-continuity-v2")]
+pub(crate) struct SealedSettlementInputs {
+    pub(crate) er_slot: Slot,
+    pub(crate) diff: ErStateDiff,
+    pub(crate) delegated: HashSet<Pubkey>,
+    pub(crate) receipts: Vec<ReceiptBalanceSettlement>,
 }
 
 pub struct EphemeralRuntime {
@@ -209,7 +217,7 @@ pub struct EphemeralRuntime {
     /// Sonic: Old ER fork trees are dropped on a dedicated reaper thread so a
     /// session reset does not synchronously destroy thousands of banks on the
     /// `solNorthStar` service thread.
-    retired_bank_forks_sender: Option<Sender<RetiredBankForks>>,
+    retired_bank_forks_sender: Option<Sender<BankForks>>,
     retired_bank_forks_reaper: Option<JoinHandle<()>>,
     retired_bank_forks_pending: Arc<AtomicU64>,
     #[cfg(test)]
@@ -335,8 +343,8 @@ impl EphemeralRuntime {
     fn spawn_bank_forks_reaper(
         pending: Arc<AtomicU64>,
         #[cfg(test)] pause: Arc<AtomicBool>,
-    ) -> (Sender<RetiredBankForks>, JoinHandle<()>) {
-        let (sender, receiver) = unbounded::<RetiredBankForks>();
+    ) -> (Sender<BankForks>, JoinHandle<()>) {
+        let (sender, receiver) = unbounded::<BankForks>();
         let thread_hdl = Builder::new()
             .name("solNorthStarReaper".to_string())
             .stack_size(8 * 1024 * 1024)
@@ -347,16 +355,7 @@ impl EphemeralRuntime {
                         std::thread::sleep(Duration::from_millis(10));
                     }
 
-                    if !retired_bank_forks.purge_slots.is_empty() {
-                        retired_bank_forks
-                            .bank_forks
-                            .root_bank()
-                            .rc
-                            .accounts
-                            .accounts_db
-                            .remove_unrooted_slots(&retired_bank_forks.purge_slots);
-                    }
-                    drop(retired_bank_forks.bank_forks);
+                    drop(retired_bank_forks);
                     pending.fetch_sub(1, Ordering::Relaxed);
                 }
             })
@@ -364,46 +363,12 @@ impl EphemeralRuntime {
         (sender, thread_hdl)
     }
 
-    fn collect_bank_forks_purge_slots(bank_forks: &BankForks) -> Vec<(Slot, BankId)> {
-        bank_forks
-            .banks()
-            .iter()
-            .map(|(&slot, bank)| (slot, bank.bank_id()))
-            .collect()
-    }
-
-    fn purge_bank_forks_slots(bank_forks: &BankForks) {
-        let purge_slots = Self::collect_bank_forks_purge_slots(bank_forks);
-        if !purge_slots.is_empty() {
-            bank_forks
-                .root_bank()
-                .rc
-                .accounts
-                .accounts_db
-                .remove_unrooted_slots(&purge_slots);
-        }
-    }
-
     fn retire_bank_forks(&self, old_bank_forks: BankForks) {
         if let Some(sender) = &self.retired_bank_forks_sender {
             self.retired_bank_forks_pending
                 .fetch_add(1, Ordering::Relaxed);
-            let retired_bank_forks = RetiredBankForks {
-                purge_slots: Self::collect_bank_forks_purge_slots(&old_bank_forks),
-                bank_forks: old_bank_forks,
-            };
-            if let Err(err) = sender.send(retired_bank_forks) {
-                let retired_bank_forks = err.0;
-                if !retired_bank_forks.purge_slots.is_empty() {
-                    retired_bank_forks
-                        .bank_forks
-                        .root_bank()
-                        .rc
-                        .accounts
-                        .accounts_db
-                        .remove_unrooted_slots(&retired_bank_forks.purge_slots);
-                }
-                drop(retired_bank_forks.bank_forks);
+            if let Err(err) = sender.send(old_bank_forks) {
+                drop(err.0);
                 self.retired_bank_forks_pending
                     .fetch_sub(1, Ordering::Relaxed);
             }
@@ -483,6 +448,7 @@ impl EphemeralRuntime {
         );
         *optimistically_confirmed_bank.write().unwrap() =
             OptimisticallyConfirmedBank { bank: frozen_bank };
+        er_history_store.notify_confirmed_slot_published(frozen_slot);
 
         if let Some(subs) = rpc_subscriptions {
             subs.notify_slot(next_bank_slot, frozen_slot, next_bank_slot);
@@ -549,7 +515,7 @@ impl EphemeralRuntime {
             ephemeral_slot,
         );
         bank.configure_er(&settings.er_fee_structure, recent_blockhash_max_age);
-        bank.set_callback(Some(Box::new(NoopDropCallback)));
+        bank.set_callback(Some(Box::new(ErBankDropCallback)));
         info!(
             "EphemeralRuntime::new: ER fees configured at {} lamports/signature",
             settings.er_fee_structure.lamports_per_signature
@@ -1598,7 +1564,6 @@ impl EphemeralRuntime {
         if let Some(rpc_service) = self.rpc_service.take() {
             let _ = rpc_service.join();
         }
-        Self::purge_bank_forks_slots(&self.bank_forks.read().unwrap());
         drop(self.retired_bank_forks_sender.take());
         if let Some(reaper) = self.retired_bank_forks_reaper.take() {
             let _ = reaper.join();
@@ -1656,7 +1621,7 @@ impl EphemeralRuntime {
             if carried_blockhashes > 0 {
                 debug!("Carried {carried_blockhashes} ER recent blockhash(es) across reset");
             }
-            bank.set_callback(Some(Box::new(NoopDropCallback)));
+            bank.set_callback(Some(Box::new(ErBankDropCallback)));
             info!(
                 "reset_to_new_parent: ER fees configured at {} lamports/signature",
                 self.settings.er_fee_structure.lamports_per_signature
@@ -1957,6 +1922,10 @@ impl EphemeralRuntime {
         // moving forward and far above L1 slots.
         const ER_SLOT_OFFSET: Slot = 1u64 << 40;
         let old_er_bank = self.bank_forks.read().unwrap().working_bank();
+        // A send can commit after the advancer's last rotation. Reanchoring
+        // carries its writes forward; close its history on the same bank.
+        old_er_bank.freeze();
+        self.er_history_store.finalize_slot(&old_er_bank);
         let current_er_tip = old_er_bank.slot();
         let ephemeral_slot = if current_er_tip >= ER_SLOT_OFFSET {
             current_er_tip.saturating_add(1)
@@ -1972,17 +1941,14 @@ impl EphemeralRuntime {
 
         let recent_blockhash_max_age =
             crate::er_recent_blockhash_max_age_for_slot_duration(self.slot_duration);
-        let mut bank = Bank::new_from_parent_ephemeral_isolated(
-            parent_bank.clone(),
-            SlotLeader::default(),
-            ephemeral_slot,
-        );
+        let mut bank =
+            Bank::new_reanchored_ephemeral(parent_bank.clone(), &old_er_bank, ephemeral_slot);
         bank.configure_er(&self.settings.er_fee_structure, recent_blockhash_max_age);
         let carried_blockhashes = bank.carry_forward_blockhashes_from(&old_er_bank);
         if carried_blockhashes > 0 {
             debug!("Carried {carried_blockhashes} ER recent blockhash(es) across reanchor");
         }
-        bank.set_callback(Some(Box::new(NoopDropCallback)));
+        bank.set_callback(Some(Box::new(ErBankDropCallback)));
         Self::prepare_initial_working_bank(&bank);
 
         let new_bf_arc = BankForks::new_rw_arc_ephemeral(bank);
@@ -2097,20 +2063,78 @@ impl EphemeralRuntime {
     /// affect the accumulator.
     pub fn state_diff_from_l1(&self) -> ErStateDiff {
         let delegated_accounts = self.delegated_accounts.read().unwrap().clone();
-        let mut overlay_accounts = self
+        let accounts = self
             .er_account_overlay
             .read()
             .unwrap()
             .iter()
-            .filter(|(pubkey, _)| *pubkey != &crate::WITHDRAWAL_SINK)
             .map(|(pubkey, account)| (*pubkey, account.clone()))
-            .collect::<Vec<_>>();
-        overlay_accounts.sort_by_key(|(pubkey, _)| pubkey.to_bytes());
+            .collect();
+        self.diff_accounts(accounts, &delegated_accounts)
+    }
 
-        let diff_accounts = overlay_accounts
+    #[cfg(feature = "checkpoint-continuity-v2")]
+    pub(crate) fn sealed_settlement_inputs(
+        &self,
+        session: Pubkey,
+    ) -> std::io::Result<Option<SealedSettlementInputs>> {
+        let Some(store) = self.lineage_store_v2() else {
+            return Ok(None);
+        };
+        let (er_slot, state) = {
+            let store = store.lock().unwrap();
+            let Some(sealed) = store.sealed() else {
+                return Ok(None);
+            };
+            let state = store
+                .sealed_state()?
+                .ok_or_else(|| std::io::Error::other("sealed state missing"))?;
+            (sealed.er_slot, state)
+        };
+        let mut delegated = HashSet::new();
+        let accounts: Vec<_> = state
+            .accounts()
+            .iter()
+            .map(|(address, value)| {
+                let key = Pubkey::new_from_array(*address);
+                if matches!(
+                    state.origin(*address),
+                    Some(crate::continuity_v2::AccountOriginV2::Delegated { .. })
+                ) {
+                    delegated.insert(key);
+                }
+                (key, value.to_account())
+            })
+            .collect();
+        let receipts = {
+            let _guard = self.bank_operation_lock.lock().unwrap();
+            self.receipt_balances_for(
+                session,
+                &delegated,
+                accounts.iter().map(|(k, a)| (k, a)),
+                Some(er_slot),
+            )
+        };
+        let diff = self.diff_accounts(accounts, &delegated);
+        Ok(Some(SealedSettlementInputs {
+            er_slot,
+            diff,
+            delegated,
+            receipts,
+        }))
+    }
+
+    fn diff_accounts(
+        &self,
+        mut accounts: Vec<(Pubkey, AccountSharedData)>,
+        delegated_accounts: &HashSet<Pubkey>,
+    ) -> ErStateDiff {
+        accounts.sort_by_key(|(pubkey, _)| pubkey.to_bytes());
+        let diff_accounts = accounts
             .into_iter()
+            .filter(|(key, _)| *key != crate::WITHDRAWAL_SINK)
             .filter_map(|(pubkey, er_account)| {
-                let l1_account = self.l1_account_for_state_diff(&pubkey, &delegated_accounts);
+                let l1_account = self.l1_account_for_state_diff(&pubkey, delegated_accounts);
                 let l1_lt_hash = l1_account
                     .as_ref()
                     .map(|account| AccountsDb::lt_hash_account(account, &pubkey).0)
@@ -2180,8 +2204,17 @@ impl EphemeralRuntime {
         let _bank_operation_guard = self.bank_operation_lock.lock().unwrap();
         let delegated_accounts = self.delegated_accounts.read().unwrap().clone();
         let overlay = self.er_account_overlay.read().unwrap();
-        let receipts = overlay
-            .iter()
+        self.receipt_balances_for(session_pda, &delegated_accounts, overlay.iter(), None)
+    }
+
+    fn receipt_balances_for<'a>(
+        &self,
+        session_pda: Pubkey,
+        delegated_accounts: &HashSet<Pubkey>,
+        accounts: impl Iterator<Item = (&'a Pubkey, &'a AccountSharedData)>,
+        through_er_slot: Option<Slot>,
+    ) -> Vec<ReceiptBalanceSettlement> {
+        let receipts = accounts
             .filter(|(er_source, account)| {
                 !delegated_accounts.contains(er_source)
                     && account.owner() == &solana_sdk_ids::system_program::id()
@@ -2225,10 +2258,11 @@ impl EphemeralRuntime {
                 .then_with(|| a.l1_recipient.to_bytes().cmp(&b.l1_recipient.to_bytes()))
         });
         payout_events_guard.retain(|event| {
-            receipt_withdrawn
-                .get(&event.er_source)
-                .map(|withdrawn| event.cumulative_withdrawn > *withdrawn)
-                .unwrap_or(true)
+            through_er_slot.is_some_and(|slot| event.er_slot > slot)
+                || receipt_withdrawn
+                    .get(&event.er_source)
+                    .map(|withdrawn| event.cumulative_withdrawn > *withdrawn)
+                    .unwrap_or(true)
         });
         if payout_events_guard.len() > MAX_WITHDRAWAL_PAYOUT_EVENTS {
             warn!(
@@ -2239,7 +2273,11 @@ impl EphemeralRuntime {
             );
             self.active.store(false, Ordering::Relaxed);
         }
-        let payout_events = payout_events_guard.clone();
+        let payout_events: Vec<_> = payout_events_guard
+            .iter()
+            .filter(|event| through_er_slot.is_none_or(|slot| event.er_slot <= slot))
+            .cloned()
+            .collect();
         drop(payout_events_guard);
 
         let mut receipt_balances = Vec::new();
@@ -6116,6 +6154,95 @@ mod tests {
     }
 
     #[test]
+    fn test_reanchor_preserves_an_inflight_confirmed_account_read() {
+        let (parent, mut runtime) = create_runtime();
+        runtime.active.store(true, Ordering::Relaxed);
+        let wallet = Pubkey::new_unique();
+        runtime.credit_deposit(&wallet, 655_240);
+        let snapshot = runtime
+            .optimistically_confirmed_bank
+            .read()
+            .unwrap()
+            .bank
+            .clone();
+        assert_eq!(snapshot.get_balance(&wallet), 655_240);
+        let unclaimed_tip = Arc::downgrade(&runtime.bank());
+        let new_parent = Bank::new_from_parent(parent, SlotLeader::default(), 1);
+        new_parent.freeze();
+        runtime.reanchor_to_l1_parent(Arc::new(new_parent));
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while unclaimed_tip.strong_count() != 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "retired fork was not released"
+            );
+            std::thread::yield_now();
+        }
+        assert_eq!(runtime.bank().get_balance(&wallet), 655_240);
+        assert_eq!(
+            snapshot.get_balance(&wallet),
+            655_240,
+            "an in-flight RPC read lost its frozen snapshot"
+        );
+        let id = snapshot.bank_id();
+        let db = snapshot.rc.accounts.accounts_db.clone();
+        drop(snapshot);
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while db.accounts_cache.contains(id) {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "released snapshot cache was not reclaimed"
+            );
+            std::thread::yield_now();
+        }
+        runtime.shutdown();
+    }
+
+    #[test]
+    fn test_reanchor_continues_er_block_height() {
+        let (l1, mut runtime) = create_runtime();
+        runtime.active.store(true, Ordering::Relaxed);
+        let rpc = rpc_client(&runtime);
+        wait_for_rpc_ready(&rpc);
+        for _ in 0..4 {
+            runtime.bank().register_unique_recent_blockhash_for_test();
+            runtime.publish_bank_for_rpc();
+        }
+        let confirmed = CommitmentConfig::confirmed();
+        let (original_hash, expiry) = rpc.get_latest_blockhash_with_commitment(confirmed).unwrap();
+        let height = rpc.get_block_height_with_commitment(confirmed).unwrap();
+        let previous = runtime
+            .optimistically_confirmed_bank
+            .read()
+            .unwrap()
+            .bank
+            .clone();
+        let l1_child = Arc::new(Bank::new_from_parent(l1, SlotLeader::default(), 1));
+        let l1_height = l1_child.block_height();
+        assert!(previous.block_height() > l1_height);
+        runtime.reanchor_to_l1_parent(l1_child.clone());
+        let published = runtime
+            .optimistically_confirmed_bank
+            .read()
+            .unwrap()
+            .bank
+            .clone();
+        for bank in [published, runtime.bank()] {
+            assert!(bank.slot() > previous.slot());
+            assert_eq!(
+                bank.block_height(),
+                previous.block_height() + (bank.slot() - previous.slot()),
+                "reanchor must advance height on the ER timeline"
+            );
+        }
+        let after = rpc.get_block_height_with_commitment(confirmed).unwrap();
+        assert!(height < after && after < expiry);
+        assert!(rpc.is_blockhash_valid(&original_hash, confirmed).unwrap());
+        assert_eq!(l1_child.block_height(), l1_height);
+        runtime.shutdown();
+    }
+
+    #[test]
     fn test_reanchor_preserves_er_recent_blockhashes() {
         agave_logger::setup();
 
@@ -6340,6 +6467,8 @@ mod tests {
         runtime.set_session_pda(session_pda);
         runtime.activate();
         runtime.credit_deposit(&source.pubkey(), 2_000_000);
+        runtime.advancer_exit.store(true, Ordering::Relaxed);
+        runtime.slot_advancer.take().unwrap().join();
 
         let transaction = Transaction::new_signed_with_payer(
             &[solana_system_interface::instruction::transfer(
@@ -6351,6 +6480,7 @@ mod tests {
             &[&source],
             runtime.bank().last_blockhash(),
         );
+        let signature = transaction.signatures[0];
         let wire = bincode::serialize(&VersionedTransaction::from(transaction)).unwrap();
         TransactionClient::send_transactions_in_batch(
             &runtime._tx_client,
@@ -6358,10 +6488,21 @@ mod tests {
             &SendTransactionServiceStats::default(),
         );
         assert_eq!(runtime.bank().get_balance(&recipient), 1_000_000);
+        let history = runtime.er_history_store.clone();
+        let included = history
+            .get_transaction(&signature, CommitmentConfig::confirmed())
+            .unwrap();
+        assert!(history
+            .get_transaction(&signature, CommitmentConfig::finalized())
+            .is_none());
 
         let new_parent = Bank::new_from_parent(parent_bank, SlotLeader::default(), 1);
         new_parent.freeze();
         runtime.reanchor_to_l1_parent(Arc::new(new_parent));
+        let finalized = history
+            .get_transaction(&signature, CommitmentConfig::finalized())
+            .expect("reanchor must not orphan the committed working-slot receipt");
+        assert_eq!(finalized.slot, included.slot);
         TransactionClient::send_transactions_in_batch(
             &runtime._tx_client,
             vec![wire],

@@ -5,8 +5,11 @@ use {
         credentials, crypto,
         journal::Record,
         portal,
-        request_signer::{SignResponse, loopback_url},
-        rpc::Account,
+        request_signer::{
+            ConfirmedErRequest, ConfirmedErResponse, SignResponse, confirmed_policy_digest,
+            loopback_url, request_identity,
+        },
+        rpc::{Account, Rpc},
         service::{ProvedRequest, RequestProver},
         settings::{Network, Settings},
     },
@@ -178,7 +181,28 @@ impl RelaySettings {
         &self.worker.0
     }
     pub fn validate(&self) -> Result<()> {
-        ensure!(self.version == 1, "unsupported relay configuration version");
+        ensure!(
+            matches!(self.version, 1 | 2),
+            "unsupported relay configuration version"
+        );
+        if self.version == 2 {
+            let url = reqwest::Url::parse(&self.worker.0.rpc_url)?;
+            ensure!(
+                self.worker.0.commitment == "confirmed"
+                    && url.scheme() == "http"
+                    && loopback_url(&url)
+                    && url.path() == "/"
+                    && url.query().is_none()
+                    && url.fragment().is_none(),
+                "confirmed signing requires a confirmed loopback ER worker"
+            );
+            if matches!(self.worker.0.network, Network::DevnetEr) {
+                ensure!(
+                    url.as_str() == "http://127.0.0.1:8910/",
+                    "devnet confirmed relay endpoint differs"
+                );
+            }
+        }
         ensure!(
             !matches!(self.worker.0.network, Network::DevnetL1) && self.worker.0.ws_url.is_none(),
             "native ER relay cannot adopt the standalone L1 discovery profile"
@@ -205,15 +229,27 @@ impl RelaySettings {
         }
         self.signer.validate()
     }
-    pub(crate) fn into_parts(self) -> (Settings, RemoteSignerConfig) {
-        (self.worker.0, self.signer)
+    pub(crate) fn into_parts(self) -> (Settings, RemoteSignerConfig, bool) {
+        (self.worker.0, self.signer, self.version == 2)
     }
 }
 #[derive(Clone, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SigningReceipt {
-    pub witness: RequestWitness,
-    pub response: SignResponse,
+#[serde(untagged, deny_unknown_fields)]
+pub enum SigningReceipt {
+    Settled {
+        witness: Box<RequestWitness>,
+        response: SignResponse,
+    },
+    ConfirmedEr {
+        confirmed_er: ConfirmedErRequest,
+        response: ConfirmedErResponse,
+    },
+}
+#[derive(Serialize)]
+#[serde(untagged)]
+enum SigningInput {
+    Settled(Box<RequestWitness>),
+    ConfirmedEr(ConfirmedErRequest),
 }
 pub(crate) struct RemoteProver {
     client: Client,
@@ -222,6 +258,8 @@ pub(crate) struct RemoteProver {
     session_context: [u8; 32],
     coordinator: Pubkey,
     source: Arc<dyn CommitmentSource>,
+    confirmed_policy: Option<String>,
+    l1_genesis: Option<[u8; 32]>,
     backpressure_until: Option<Instant>,
     discovery_after: Option<Pubkey>,
     rejected: BTreeMap<[u8; 32], Instant>,
@@ -232,6 +270,7 @@ impl RemoteProver {
         settings: &Settings,
         config: RemoteSignerConfig,
         source: Arc<dyn CommitmentSource>,
+        confirmed: bool,
     ) -> Result<Self> {
         config.validate()?;
         let token = credentials::bearer(&config.bearer_token_file)?;
@@ -241,12 +280,35 @@ impl RemoteProver {
         value.set_sensitive(true);
         let mut headers = HeaderMap::new();
         headers.insert(AUTHORIZATION, value);
-        let client = Client::builder()
+        let builder = Client::builder()
             .default_headers(headers)
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(3))
-            .timeout(Duration::from_secs(25))
-            .build()?;
+            .timeout(Duration::from_secs(25));
+        let client = if loopback_url(&reqwest::Url::parse(&config.url)?) {
+            builder.no_proxy()
+        } else {
+            builder
+        }
+        .build()?;
+        let confirmed_policy = if confirmed {
+            let url = reqwest::Url::parse(&settings.rpc_url)?;
+            Some(confirmed_policy_digest(&config.policy_sha256, url.as_str()))
+        } else {
+            None
+        };
+        let l1_genesis = if confirmed {
+            let l1 = Rpc::new(
+                settings
+                    .l1_rpc_url
+                    .as_deref()
+                    .context("missing confirmed relay L1 RPC")?,
+                "finalized",
+            )?;
+            Some(l1.genesis()?.parse::<Pubkey>()?.to_bytes())
+        } else {
+            None
+        };
         Ok(Self {
             client,
             config,
@@ -259,6 +321,8 @@ impl RemoteProver {
             )?,
             coordinator: settings.coordinator,
             source,
+            confirmed_policy,
+            l1_genesis,
             backpressure_until: None,
             discovery_after: None,
             rejected: BTreeMap::new(),
@@ -273,8 +337,44 @@ impl RemoteProver {
         request: &Request,
         historical: bool,
     ) -> Result<crypto::VrfResult> {
-        let witness = &receipt.witness;
-        let response = &receipt.response;
+        let (witness, response) = match receipt {
+            SigningReceipt::Settled { witness, response } => {
+                ensure!(
+                    historical || self.confirmed_policy.is_none(),
+                    "confirmed mode cannot use a settled proof response"
+                );
+                (witness, response)
+            }
+            SigningReceipt::ConfirmedEr {
+                confirmed_er,
+                response,
+            } => {
+                let expected_id = request_identity(
+                    &self.l1_genesis.context("missing confirmed relay genesis")?,
+                    &self.session_context,
+                    &self.coordinator.to_bytes(),
+                    &address.to_bytes(),
+                );
+                ensure!(
+                    response.version == 1
+                        && self.confirmed_policy.as_ref() == Some(&response.policy_sha256)
+                        && response.request_id == expected_id
+                        && response.public_key
+                            == Pubkey::new_from_array(self.public_key).to_string()
+                        && confirmed_er.address == address.to_string()
+                        && confirmed_er.request_data_sha256 == hash(&[data])
+                        && response.request_data_sha256 == confirmed_er.request_data_sha256
+                        && response.alpha_hex == hex::encode(request.alpha)
+                        && response.observation_er_slot >= confirmed_er.min_er_slot
+                        && response.observation_er_slot >= request.request_slot
+                        && response.observation_er_slot < request.deadline_slot,
+                    "confirmed ER signing response differs"
+                );
+                let result = response.result()?;
+                crypto::verify_output(&self.public_key, &request.alpha, &result)?;
+                return Ok(result);
+            }
+        };
         let root = witness
             .opening
             .commitment()
@@ -332,7 +432,7 @@ impl RequestProver for RemoteProver {
         ))))
     }
     fn requires_retained_journal(&self) -> bool {
-        self.config.retained_policy.is_some()
+        self.confirmed_policy.is_some() || self.config.retained_policy.is_some()
     }
     fn candidates(&self) -> Option<Result<Vec<Pubkey>>> {
         Some(self.source.candidates().and_then(|mut candidates| {
@@ -372,28 +472,48 @@ impl RequestProver for RemoteProver {
         address: &Pubkey,
         account: &Account,
         request: &Request,
+        observation_slot: u64,
     ) -> Result<Option<ProvedRequest>> {
-        let Some(witness) = self.source.witness(address)? else {
-            return Ok(None);
+        let data_hash = hash(&[&account.data]);
+        let (admission, fingerprint) = if self.confirmed_policy.is_some() {
+            (
+                SigningInput::ConfirmedEr(ConfirmedErRequest {
+                    address: address.to_string(),
+                    min_er_slot: observation_slot,
+                    request_data_sha256: data_hash,
+                }),
+                hash(&[address.as_ref(), &data_hash]),
+            )
+        } else {
+            let Some(witness) = self.source.witness(address)? else {
+                return Ok(None);
+            };
+            ensure!(
+                witness.account.address == address.to_bytes()
+                    && witness.account.owner == account.owner.to_bytes()
+                    && witness.data == account.data
+                    && !account.executable,
+                "checkpoint witness differs from current request"
+            );
+            let root = witness
+                .opening
+                .commitment()
+                .context("invalid request opening")?;
+            ensure!(
+                witness.verify(&self.session_context, &root),
+                "current request witness membership differs"
+            );
+            if witness.er_slot < request.request_slot || witness.er_slot >= request.deadline_slot {
+                return Ok(None);
+            }
+            let fingerprint = hash(&[
+                address.as_ref(),
+                &account.data,
+                &witness.er_slot.to_le_bytes(),
+                &root,
+            ]);
+            (SigningInput::Settled(Box::new(witness)), fingerprint)
         };
-        ensure!(
-            witness.account.address == address.to_bytes()
-                && witness.account.owner == account.owner.to_bytes()
-                && witness.data == account.data
-                && !account.executable,
-            "checkpoint witness differs from current request"
-        );
-        let root = witness
-            .opening
-            .commitment()
-            .context("invalid request opening")?;
-        ensure!(
-            witness.verify(&self.session_context, &root),
-            "current request witness membership differs"
-        );
-        if witness.er_slot < request.request_slot || witness.er_slot >= request.deadline_slot {
-            return Ok(None);
-        }
         let input = hash(&[
             b"relay-completed-proof-cache-v1",
             address.as_ref(),
@@ -414,12 +534,6 @@ impl RequestProver for RemoteProver {
         {
             return Ok(None);
         }
-        let fingerprint = hash(&[
-            address.as_ref(),
-            &account.data,
-            &witness.er_slot.to_le_bytes(),
-            &root,
-        ]);
         let now = Instant::now();
         self.rejected
             .retain(|_, rejected| now.duration_since(*rejected) < Duration::from_secs(60));
@@ -429,7 +543,7 @@ impl RequestProver for RemoteProver {
         let response = match self
             .client
             .post(format!("{}/v1/sign", self.config.url.trim_end_matches('/')))
-            .json(&witness)
+            .json(&admission)
             .send()
         {
             Ok(response) => response,
@@ -478,9 +592,18 @@ impl RequestProver for RemoteProver {
             bytes.len() <= 32 * 1024,
             "remote signing response exceeds bounds"
         );
-        let response: SignResponse =
-            serde_json::from_slice(&bytes).context("invalid remote signing response")?;
-        let receipt = SigningReceipt { witness, response };
+        let receipt = match admission {
+            SigningInput::Settled(witness) => SigningReceipt::Settled {
+                witness,
+                response: serde_json::from_slice(&bytes)
+                    .context("invalid settled signing response")?,
+            },
+            SigningInput::ConfirmedEr(confirmed_er) => SigningReceipt::ConfirmedEr {
+                confirmed_er,
+                response: serde_json::from_slice(&bytes)
+                    .context("invalid confirmed signing response")?,
+            },
+        };
         let result = self.validate(&receipt, address, &account.data, request, false)?;
         self.discovery_after = Some(*address);
         if self.completed.len() >= northstar_vrf_protocol::MAX_STATE_ACCOUNTS

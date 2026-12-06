@@ -656,19 +656,42 @@ impl Manager {
             }
         }
         let session_pda = (*runtime.session_pda().read().unwrap())?;
-        let diff = runtime.state_diff_from_l1();
         let checkpoint = runtime.checkpoint_artifact_v1();
         let continuity = runtime.checkpoint_artifact_v2();
-        let er_slot = continuity.as_ref().map_or_else(
-            || {
+        #[cfg(feature = "checkpoint-continuity-v2")]
+        let sealed = if continuity.is_some() {
+            match runtime.sealed_settlement_inputs(session_pda) {
+                Ok(Some(inputs)) => Some((
+                    inputs.er_slot,
+                    inputs.diff,
+                    inputs.delegated,
+                    inputs.receipts,
+                )),
+                result => {
+                    runtime.quarantine_checkpoint("checkpoint_lineage_recovery_failed");
+                    warn!("Sealed settlement inputs unavailable: {:?}", result.err());
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
+        let live_settlement_inputs = || {
+            (
                 checkpoint.as_ref().map_or_else(
                     || runtime.bank().slot(),
                     |artifact| artifact.checkpoint.er_slot,
-                )
-            },
-            |artifact| artifact.checkpoint.er_slot,
-        );
-        let receipt_balances = runtime.settlement_receipt_balances(session_pda);
+                ),
+                runtime.state_diff_from_l1(),
+                runtime.delegated_accounts(),
+                runtime.settlement_receipt_balances(session_pda),
+            )
+        };
+        #[cfg(feature = "checkpoint-continuity-v2")]
+        let (er_slot, diff, delegated, receipt_balances) =
+            sealed.unwrap_or_else(live_settlement_inputs);
+        #[cfg(not(feature = "checkpoint-continuity-v2"))]
+        let (er_slot, diff, delegated, receipt_balances) = live_settlement_inputs();
         #[cfg(not(feature = "checkpoint-continuity-v2"))]
         let token_withdrawals = runtime.settlement_token_withdrawals(er_slot);
         #[cfg(feature = "checkpoint-continuity-v2")]
@@ -684,13 +707,12 @@ impl Manager {
         } else {
             runtime.settlement_token_withdrawals(er_slot)
         };
-        let mut plan = build_settlement_plan(
-            &diff,
-            &runtime.delegated_accounts(),
-            er_slot,
-            receipt_balances,
-        )
-        .or_else(|| {
+        let build_plan = if continuity.is_some() {
+            settlement::build_continuity_settlement_plan
+        } else {
+            build_settlement_plan
+        };
+        let mut plan = build_plan(&diff, &delegated, er_slot, receipt_balances).or_else(|| {
             (!token_withdrawals.is_empty() || checkpoint.is_some() || continuity.is_some()).then(
                 || SettlementPlan {
                     er_slot,
