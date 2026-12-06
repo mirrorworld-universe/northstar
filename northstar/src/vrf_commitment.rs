@@ -320,7 +320,10 @@ mod tests {
     fn confirmed_discovery_finds_pending_request_without_an_accepted_head() {
         use {
             crate::{
-                continuity_v2::{CommittedAccountV2, RecordedTransitionV2, TransitionPayloadV2},
+                continuity_v2::{
+                    test_execution_wire, CommittedAccountV2, RecordedTransitionV2,
+                    TransitionPayloadV2,
+                },
                 lineage_store_v2::StartupModeV2,
             },
             std::sync::Arc,
@@ -350,16 +353,17 @@ mod tests {
         )];
         let mut after = before.clone();
         after.apply_execution(&pre, &post).unwrap();
+        let (transaction, execution_result) = test_execution_wire(1);
         store
             .append(RecordedTransitionV2 {
                 er_slot: 1,
                 before: before.opening().unwrap(),
                 after: after.opening().unwrap(),
                 payload: TransitionPayloadV2::Execution {
-                    transaction: vec![1],
+                    transaction,
                     pre,
                     post,
-                    execution_result: vec![],
+                    execution_result,
                     replay: vec![],
                 },
                 readonly_l1_values: vec![],
