@@ -270,6 +270,14 @@ fn regression_v2_capacity_backpressure_preserves_signed_retry_across_settlement(
             for _ in initial..crate::checkpoint_v2::MAX_CHECKPOINT_TRANSITIONS_V2 {
                 fixture.transfer(runtime, Pubkey::new_unique(), 1_000_000);
             }
+            assert_eq!(
+                runtime
+                    ._tx_client
+                    .checkpoint_admission()
+                    .unwrap()
+                    .remaining_transitions,
+                0
+            );
             let transaction = VersionedTransaction::from(Transaction::new_signed_with_payer(
                 &[transfer(&fixture.payer.pubkey(), &recipient, 1_000_000)],
                 Some(&fixture.payer.pubkey()),
@@ -335,6 +343,225 @@ fn regression_v2_capacity_backpressure_preserves_signed_retry_across_settlement(
     })();
     manager.shutdown_runtime();
     assert!(result.is_ok(), "{result:?}");
+}
+
+#[test]
+fn regression_v2_rpc_acknowledges_successor_before_l1_settlement() {
+    use {
+        solana_commitment_config::{CommitmentConfig, CommitmentLevel},
+        solana_rpc::rpc::ErTxExecutor,
+        solana_rpc_client::rpc_client::RpcClient,
+        solana_rpc_client_types::{config::RpcSendTransactionConfig, request::RpcRequest},
+    };
+    let fixture = Fixture::new();
+    let mut root = fixture.parent.clone();
+    let directory = tempfile::tempdir().unwrap();
+    let config = crate::ManagerConfig {
+        portal_program_id: PORTAL_PROGRAM_ID,
+        manager_account: fixture.manager.clone(),
+        checkpoint_plan_dir: Some(directory.path().join("plans")),
+    };
+    let mut manager = crate::Manager::new(config.clone());
+    let start = |manager: &mut crate::Manager, root: Arc<Bank>| {
+        manager
+            .init_runtime(
+                root,
+                create_test_cluster_info(),
+                find_free_addr(),
+                find_free_addr(),
+                find_free_addr(),
+            )
+            .unwrap();
+    };
+    start(&mut manager, root.clone());
+    manager.activate_session(root.clone(), fixture.session, 0, 10_000, 1_000);
+    manager.process_finalized_l1_inputs(&root);
+    let proposed = Bank::new_from_parent(root.clone(), SlotLeader::default(), root.slot() + 20);
+    let (_, _, transactions) = manager
+        .settlement_transactions_if_due(&proposed, proposed.last_blockhash())
+        .unwrap();
+    // Hold even the predecessor proposal off L1 until after the successor's receipt.
+    assert_eq!(transactions.len(), 1);
+    drop(proposed);
+    manager.reanchor_to_l1_parent(root.clone());
+    let recipient = Pubkey::new_unique();
+    let batch = crate::checkpoint_v2::MAX_CHECKPOINT_TRANSITIONS_V2 as u64;
+    let extra: u64 = (1..=batch).sum();
+    let (prefix, wire) = {
+        let runtime = manager.runtime.as_ref().unwrap();
+        let tx = VersionedTransaction::from(Transaction::new_signed_with_payer(
+            &[transfer(&fixture.payer.pubkey(), &recipient, 1_000_000)],
+            Some(&fixture.payer.pubkey()),
+            &[&fixture.payer],
+            runtime.bank().last_blockhash(),
+        ));
+        let wire = bincode::serialize(&tx).unwrap();
+        let rpc = RpcClient::new(runtime.rpc_addr());
+        let admission = || {
+            rpc.send::<serde_json::Value>(
+                RpcRequest::Custom {
+                    method: "getErAdmissionStatus",
+                },
+                serde_json::json!([]),
+            )
+            .unwrap()
+        };
+        let before = admission();
+        assert_eq!(before["session"], fixture.session.to_string());
+        assert!(before["acceptedErSlot"].is_null());
+        let sealed_slot = runtime.checkpoint_artifact_v2().unwrap().checkpoint.er_slot;
+        assert_eq!(before["sealedErSlot"], sealed_slot);
+        assert!(before["bankSlot"].as_u64().unwrap() > sealed_slot);
+        assert_eq!(
+            before["remainingTransitions"],
+            crate::lineage_store_v2::MAX_QUEUED_TRANSITIONS_V2
+        );
+        let signature = rpc
+            .send_transaction_with_config(
+                &tx,
+                RpcSendTransactionConfig {
+                    preflight_commitment: Some(CommitmentLevel::Confirmed),
+                    ..RpcSendTransactionConfig::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(signature, tx.signatures[0]);
+        let started = Instant::now();
+        let receipt = loop {
+            if let Some(status) = rpc
+                .get_signature_statuses(&[signature])
+                .unwrap()
+                .value
+                .into_iter()
+                .next()
+                .flatten()
+            {
+                assert!(status.err.is_none());
+                if status.satisfies_commitment(CommitmentConfig::confirmed()) {
+                    break status.slot;
+                }
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(5),
+                "ER receipt did not confirm"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let after = admission();
+        assert!(after["bankSlot"].as_u64().unwrap() >= receipt);
+        assert_eq!(after["sealedErSlot"], before["sealedErSlot"]);
+        assert_eq!(
+            after["remainingTransitions"],
+            crate::lineage_store_v2::MAX_QUEUED_TRANSITIONS_V2 - 1
+        );
+        let prefix = runtime.checkpoint_artifact_v2().unwrap();
+        assert!(
+            receipt > prefix.checkpoint.er_slot,
+            "receipt must be in the successor"
+        );
+        let store = runtime.lineage_store_v2().unwrap();
+        let store = store.lock().unwrap();
+        assert!(store.accepted_head().is_none());
+        assert_eq!(store.unsealed().len(), 1);
+        assert!(!store
+            .accepted_state()
+            .accounts()
+            .contains_key(&recipient.to_bytes()));
+        assert_eq!(runtime.bank().get_balance(&recipient), 1_000_000);
+        drop(store);
+        for amount in 1..=batch {
+            let tx = VersionedTransaction::from(Transaction::new_signed_with_payer(
+                &[transfer(&fixture.payer.pubkey(), &recipient, amount)],
+                Some(&fixture.payer.pubkey()),
+                &[&fixture.payer],
+                runtime.bank().last_blockhash(),
+            ));
+            runtime
+                ._tx_client
+                .execute_wire(bincode::serialize(&tx).unwrap())
+                .unwrap();
+        }
+        assert_eq!(runtime.bank().get_balance(&recipient), 1_000_000 + extra);
+        (prefix, wire)
+    };
+    manager.shutdown_runtime();
+    manager = crate::Manager::new(config);
+    start(&mut manager, root.clone());
+    assert!(manager.resume_active_session_from_l1(root.clone()));
+    {
+        let runtime = manager.runtime.as_ref().unwrap();
+        assert_eq!(runtime.bank().get_balance(&recipient), 1_000_000 + extra);
+        assert!(
+            matches!(runtime._tx_client.execute_wire(wire), Err(solana_rpc::rpc::ErTxError::Rejected(message)) if message == "transaction already processed")
+        );
+    }
+    let first = super::token_settlement_v2::settle_checkpoint_without_restart(
+        &mut manager,
+        &mut root,
+        |_| Ok(true),
+    )
+    .unwrap();
+    assert_eq!(first, prefix);
+    let prefix_steps = {
+        let store = manager
+            .runtime
+            .as_ref()
+            .unwrap()
+            .lineage_store_v2()
+            .unwrap();
+        let store = store.lock().unwrap();
+        assert_eq!(store.unsealed().len(), batch as usize + 1);
+        let tail_slot = store.unsealed()[batch as usize].er_slot;
+        store
+            .unsealed()
+            .iter()
+            .take_while(|step| step.er_slot < tail_slot)
+            .count()
+    };
+    assert!((1..=batch as usize).contains(&prefix_steps));
+    let proposed = Bank::new_from_parent(root.clone(), SlotLeader::default(), root.slot() + 20);
+    assert!(manager
+        .settlement_transactions_if_due(&proposed, proposed.last_blockhash())
+        .is_some());
+    drop(proposed);
+    let runtime = manager.runtime.as_ref().unwrap();
+    let inputs = runtime
+        .sealed_settlement_inputs(fixture.session)
+        .unwrap()
+        .unwrap();
+    let prefix_recipient = inputs
+        .diff
+        .accounts
+        .iter()
+        .find(|row| row.pubkey == recipient)
+        .unwrap();
+    assert_eq!(
+        prefix_recipient.er_account.lamports(),
+        1_000_000 + (1..prefix_steps as u64).sum::<u64>()
+    );
+    assert_eq!(runtime.bank().get_balance(&recipient), 1_000_000 + extra);
+    let second = super::token_settlement_v2::settle_checkpoint_without_restart(
+        &mut manager,
+        &mut root,
+        |_| Ok(true),
+    )
+    .unwrap();
+    assert_eq!(second.pre, first.post);
+    assert_eq!(second.checkpoint.step_count, prefix_steps as u32);
+    let third = super::token_settlement_v2::settle_checkpoint_without_restart(
+        &mut manager,
+        &mut root,
+        |_| Ok(true),
+    )
+    .unwrap();
+    assert_eq!(third.pre, second.post);
+    assert_eq!(
+        third.checkpoint.step_count,
+        batch as u32 + 1 - prefix_steps as u32
+    );
+    let runtime = manager.runtime.as_ref().unwrap();
+    assert_eq!(runtime.bank().get_balance(&recipient), 1_000_000 + extra);
+    manager.shutdown_runtime();
 }
 
 #[test]

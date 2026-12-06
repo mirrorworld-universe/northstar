@@ -13,6 +13,25 @@ FULFILLER = Path("/etc/northstar-vrf-relay/fulfiller.json")
 BEARER = Path("/etc/northstar-vrf-relay/bearer")
 CREDENTIALS = "/run/northstar-vrf-relay/"
 FLAG = "--vrf-relay-config"
+CONFIRMED_FIELDS = {'source_revision', 'binary_sha256', 'unit_sha256', 'pid'}
+
+
+def confirmed(profile):
+    return profile['configuration']['version'] == 2
+
+
+def settled_projection(profile):
+    return {k: v for k, v in profile.items() if k != 'confirmed_signer'} | {
+        'configuration': profile['configuration'] | {'version': 1}}
+
+
+def expected_signer(profile):
+    configuration = profile['configuration']
+    digest = configuration['signer']['policy_sha256']
+    if confirmed(profile):
+        url = configuration['worker']['rpc_url'].rstrip('/') + '/'
+        digest = hashlib.sha256(b'northstar-vrf-confirmed-er-policy-v1\0' + digest.encode('ascii') + url.encode('ascii')).hexdigest()
+    return digest, 'trusted_er_confirmed' if confirmed(profile) else 'finalized_portal_checkpoint_membership'
 
 
 def read_profile(path, expected):
@@ -25,7 +44,8 @@ def read_profile(path, expected):
     require(len(raw)<=65536 and hashlib.sha256(raw).hexdigest()==expected,"relay source digest differs")
     value=json.loads(raw)
     require(isinstance(value,dict) and set(value) in ({"version","context","configuration"},
-            {"version","context","configuration","retained_upgrade_receipt_sha256"})
+            {"version","context","configuration","retained_upgrade_receipt_sha256"},
+            {"version","context","configuration","retained_upgrade_receipt_sha256","confirmed_signer"})
             and type(value["version"]) is int and value["version"]==1,"relay source schema differs")
     return value
 
@@ -33,7 +53,17 @@ def read_profile(path, expected):
 def validate(profile, identity, genesis, l1_rpc, er_rpc):
     require(profile.get("version")==1 and profile.get("context")==identity["context"],"relay retained context differs")
     config=profile.get("configuration")
-    require(isinstance(config,dict) and set(config)=={"version","worker","signer"} and config["version"]==1,"relay configuration schema differs")
+    require(isinstance(config,dict) and set(config)=={"version","worker","signer"}
+            and type(config['version']) is int and config['version'] in (1, 2),"relay configuration schema differs")
+    require(confirmed(profile) == ('confirmed_signer' in profile), 'confirmed relay requires a reviewed signer installation')
+    if confirmed(profile):
+        signer_review = profile['confirmed_signer']
+        require(isinstance(signer_review,dict) and set(signer_review) in (CONFIRMED_FIELDS,CONFIRMED_FIELDS|{'relay_source_revision'})
+                and all(isinstance(signer_review.get(k),str) and re.fullmatch('[0-9a-f]{40}',signer_review[k])
+                        for k in ('source_revision','relay_source_revision') if k in signer_review)
+                and all(re.fullmatch('[0-9a-f]{64}',signer_review.get(k,'')) for k in ('binary_sha256','unit_sha256'))
+                and type(signer_review['pid']) is int and signer_review['pid']>0
+                and er_rpc=='http://127.0.0.1:8910','confirmed signer installation binding differs')
     worker,signer=config["worker"],config["signer"]
     allowed={"network","rpc_url","ws_url","expected_genesis","l1_rpc_url","er_session","er_session_context","coordinator","verifier","coordinator_programdata_sha256","verifier_programdata_sha256","vrf_public_key","fulfiller","signer_file","state_dir","commitment","allowed_consumers","request_addresses","allow_store","poll_ms","max_attempts","max_records"}
     require(isinstance(worker,dict) and allowed-{"ws_url","request_addresses"} <= set(worker) <= allowed
@@ -61,8 +91,11 @@ def validate(profile, identity, genesis, l1_rpc, er_rpc):
             and signer["url"]=="http://127.0.0.1:9030" and signer["bearer_token_file"]==CREDENTIALS+"vrf-relay-bearer"
             and isinstance(signer["policy_sha256"],str) and re.fullmatch("[0-9a-f]{64}",signer["policy_sha256"]),"isolated signer binding differs")
     retained='retained_policy' in signer
-    require(set(profile)==({'version','context','configuration','retained_upgrade_receipt_sha256'} if retained
-                         else {'version','context','configuration'}),'retained relay receipt selection differs')
+    require(not confirmed(profile) or retained, 'only a qualified retained relay can switch signing mode')
+    expected={'version','context','configuration'}
+    if retained: expected.add('retained_upgrade_receipt_sha256')
+    if confirmed(profile): expected.add('confirmed_signer')
+    require(set(profile)==expected,'retained relay receipt selection differs')
     if retained:
         binding=signer['retained_policy']
         require(isinstance(binding,dict) and set(binding)=={'policy_sha256','coordinator_programdata_sha256'}
@@ -85,6 +118,16 @@ def validate(profile, identity, genesis, l1_rpc, er_rpc):
 
 def retained_transition(previous,profile):
     if previous==profile:return True
+    if confirmed(profile) and previous is not None and confirmed(previous):
+        review = profile['confirmed_signer']
+        require('relay_source_revision' in review and profile==previous | {
+            'confirmed_signer':previous['confirmed_signer'] | {'relay_source_revision':review['relay_source_revision']}},
+            'confirmed relay source update changed the retained signer binding')
+        return False
+    if confirmed(profile) or (previous is not None and confirmed(previous)):
+        require(confirmed(profile) and previous is not None and not confirmed(previous)
+                and previous==settled_projection(profile), 'confirmed cutover can only change the signing mode')
+        return False
     retained=profile['configuration']['signer'].get('retained_policy')
     if previous is None:
         require(retained is None,'retained relay requires a qualified previous profile')
@@ -157,9 +200,10 @@ def preflight(upgrade, profile):
             and properties.get("Restart")=="no" and properties.get("NRestarts")=="0" and properties.get("MainPID", "0").isdigit()
             and int(properties["MainPID"])>0,"isolated signer service is not independently ready")
     info=json.loads(upgrade.ops.execute(["sudo","-n","python3","-B",Path(__file__).resolve(),"info"]))
+    digest, commitment = expected_signer(profile)
     require(info.get("version")==1 and info.get("public_key")==profile["configuration"]["worker"]["vrf_public_key"]
-            and info.get("policy_sha256")==profile["configuration"]["signer"]["policy_sha256"]
-            and info.get("commitment")=="finalized_portal_checkpoint_membership" and info.get("arbitrary_alpha") is False,"isolated signer policy differs")
+            and info.get("policy_sha256")==digest and info.get("commitment")==commitment
+            and info.get("arbitrary_alpha") is False,"isolated signer policy differs")
 
 
 def install(upgrade):

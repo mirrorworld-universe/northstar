@@ -1,5 +1,6 @@
 // Sonic: Independent Geyser plugins for the ER slot namespace.
 mod geyser;
+mod settlement_rpc;
 #[cfg(feature = "vrf-relay")]
 mod vrf_relay;
 
@@ -13,6 +14,7 @@ use {
         portal_state::{PortalAccount, try_parse_raw_portal_account},
     },
     northstar_portal::SettlementStatus,
+    settlement_rpc::{Offer as SettlementRpcOffer, RPC_DEADLINE},
     solana_account::ReadableAccount,
     solana_gossip::cluster_info::ClusterInfo,
     solana_hash::Hash,
@@ -30,7 +32,7 @@ use {
             atomic::{AtomicBool, Ordering},
         },
         thread::{Builder, JoinHandle},
-        time::Duration,
+        time::{Duration, Instant},
     },
 };
 
@@ -136,16 +138,34 @@ enum PendingSettlementStatus {
     Failed,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Default)]
+pub(crate) struct NorthStarStartup<'a> {
+    pub(crate) relay_config: Option<&'a std::path::Path>,
+    pub(crate) settlement_genesis: Option<Hash>,
+}
+
+#[derive(Debug)]
 struct PendingSettlementSubmission {
     er_slot: u64,
     checksum: [u8; 32],
     signatures: Vec<Signature>,
     recent_blockhash: Hash,
+    first_submit_l1_slot: u64,
     submitted_l1_slot: u64,
     attempts: u64,
+    forward_backpressured: bool,
+    phase: &'static str,
     current_transaction: Transaction,
     remaining_transactions: Vec<Transaction>,
+    rpc_live: Arc<AtomicBool>,
+    rpc_attempts: u8,
+    rpc_last_offer_l1_slot: Option<u64>,
+}
+
+impl Drop for PendingSettlementSubmission {
+    fn drop(&mut self) {
+        self.rpc_live.store(false, Ordering::Release);
+    }
 }
 
 impl PendingSettlementSubmission {
@@ -171,10 +191,16 @@ impl PendingSettlementSubmission {
                 checksum,
                 signatures,
                 recent_blockhash,
+                first_submit_l1_slot: submitted_l1_slot,
                 submitted_l1_slot,
                 attempts,
+                forward_backpressured: false,
+                phase: settlement_phase(&current_transaction),
                 current_transaction: current_transaction.clone(),
                 remaining_transactions: transactions,
+                rpc_live: Arc::new(AtomicBool::new(true)),
+                rpc_attempts: 0,
+                rpc_last_offer_l1_slot: None,
             },
             current_transaction,
         ))
@@ -214,20 +240,103 @@ impl PendingSettlementSubmission {
             .into_iter()
             .collect();
         self.recent_blockhash = transaction.message.recent_blockhash;
+        self.first_submit_l1_slot = bank.slot();
         self.submitted_l1_slot = bank.slot();
+        self.forward_backpressured = false;
+        self.phase = settlement_phase(transaction);
         self.current_transaction = transaction.clone();
+        self.rpc_live.store(false, Ordering::Release);
+        self.rpc_live = Arc::new(AtomicBool::new(true));
+        self.rpc_attempts = 0;
+        self.rpc_last_offer_l1_slot = None;
+    }
+
+    fn offer_rpc_if_due(&mut self, bank: &Bank, rpc: &Sender<SettlementRpcOffer>) {
+        const FIRST_DELAY_SLOTS: u64 = 8;
+        const RETRY_INTERVAL_SLOTS: u64 = 12;
+        const MAX_ATTEMPTS: u8 = 3;
+        const MIN_BLOCKHASH_HEADROOM: usize = 16;
+        let slot = bank.slot();
+        let next_offer = self.rpc_last_offer_l1_slot.map_or_else(
+            || self.first_submit_l1_slot.saturating_add(FIRST_DELAY_SLOTS),
+            |last| last.saturating_add(RETRY_INTERVAL_SLOTS),
+        );
+        if self.rpc_attempts >= MAX_ATTEMPTS
+            || slot < next_offer
+            || !bank.is_hash_valid_for_age(
+                &self.recent_blockhash,
+                solana_clock::MAX_PROCESSING_AGE - MIN_BLOCKHASH_HEADROOM,
+            )
+        {
+            return;
+        }
+        if rpc
+            .try_send(SettlementRpcOffer {
+                transaction: self.current_transaction.clone(),
+                live: self.rpc_live.clone(),
+                deadline: Instant::now() + RPC_DEADLINE,
+                min_context_slot: self.first_submit_l1_slot,
+                er_slot: self.er_slot,
+                phase: self.phase,
+            })
+            .is_ok()
+        {
+            self.rpc_attempts += 1;
+            self.rpc_last_offer_l1_slot = Some(slot);
+        }
     }
 
     fn should_rebroadcast(&self, bank: &Bank) -> bool {
         const SETTLEMENT_REBROADCAST_INTERVAL_SLOTS: u64 = 10;
-        bank.slot()
-            >= self
-                .submitted_l1_slot
-                .saturating_add(SETTLEMENT_REBROADCAST_INTERVAL_SLOTS)
+        let interval = if self.forward_backpressured {
+            1
+        } else {
+            SETTLEMENT_REBROADCAST_INTERVAL_SLOTS
+        };
+        bank.slot() >= self.submitted_l1_slot.saturating_add(interval)
     }
 
-    fn mark_rebroadcasted(&mut self, bank: &Bank) {
+    fn dispatch(
+        &mut self,
+        bank: &Bank,
+        sender: &BankingPacketSender,
+        forward_sender: Option<&Sender<(BankingPacketBatch, bool)>>,
+        kind: &'static str,
+    ) {
+        let outcome = submit_settlement_transactions(
+            sender,
+            forward_sender,
+            std::slice::from_ref(&self.current_transaction),
+        );
         self.submitted_l1_slot = bank.slot();
+        self.forward_backpressured = matches!(outcome, Err(SettlementSubmitError::ForwardFull));
+        let outcome = match outcome {
+            Ok(()) if forward_sender.is_some() => "local_and_forward_queued",
+            Ok(()) => "local_queued",
+            Err(SettlementSubmitError::Local(_)) => "local_disconnected",
+            Err(SettlementSubmitError::ForwardFull) => "local_queued_forward_full",
+            Err(SettlementSubmitError::ForwardDisconnected) => "local_queued_forward_disconnected",
+        };
+        let level = if self.forward_backpressured && kind == "retry" {
+            Level::Debug
+        } else {
+            Level::Info
+        };
+        log!(
+            level,
+            "Portal settlement dispatch phase={} er_slot={} l1_slot={} first_submit_l1_slot={} \
+             plan_attempt={} signature={} kind={kind} outcome={outcome}",
+            self.phase,
+            self.er_slot,
+            bank.slot(),
+            self.first_submit_l1_slot,
+            self.attempts,
+            self.current_transaction
+                .signatures
+                .first()
+                .copied()
+                .unwrap_or_default()
+        );
     }
 
     fn failed_signature_reasons(&self, bank: &Bank) -> Vec<(Signature, String)> {
@@ -242,6 +351,16 @@ impl PendingSettlementSubmission {
             })
             .collect()
     }
+}
+
+fn settlement_phase(transaction: &Transaction) -> &'static str {
+    transaction
+        .message
+        .instructions
+        .first()
+        .map_or("other", |ix| {
+            northstar::settlement_instruction_kind(&ix.data)
+        })
 }
 
 #[cfg(test)]
@@ -399,6 +518,7 @@ fn submit_settlement_if_due(
     forward_sender: Option<&Sender<(BankingPacketBatch, bool)>>,
     pending_settlement: &mut Option<PendingSettlementSubmission>,
     settlement_attempts: &mut u64,
+    rpc_fallback: Option<&Sender<SettlementRpcOffer>>,
 ) {
     if submit_next_pending_settlement_if_ready(
         manager,
@@ -406,6 +526,7 @@ fn submit_settlement_if_due(
         sender,
         forward_sender,
         pending_settlement,
+        rpc_fallback,
     ) {
         return;
     }
@@ -421,31 +542,39 @@ fn submit_settlement_if_due(
     };
 
     *settlement_attempts = settlement_attempts.saturating_add(1);
-    let Some((pending, transaction)) = PendingSettlementSubmission::new(
+    submit_prepared_settlement(
+        bank,
+        sender,
+        forward_sender,
+        pending_settlement,
+        (er_slot, checksum, transactions),
+        *settlement_attempts,
+    );
+}
+
+fn submit_prepared_settlement(
+    bank: &Bank,
+    sender: &BankingPacketSender,
+    forward_sender: Option<&Sender<(BankingPacketBatch, bool)>>,
+    pending_settlement: &mut Option<PendingSettlementSubmission>,
+    (er_slot, checksum, transactions): (u64, [u8; 32], Vec<Transaction>),
+    attempt: u64,
+) {
+    let Some((pending, _)) = PendingSettlementSubmission::new(
         er_slot,
         checksum,
-        recent_blockhash,
+        bank.last_blockhash(),
         bank.slot(),
-        *settlement_attempts,
+        attempt,
         transactions,
     ) else {
         return;
     };
-
-    if let Err(err) =
-        submit_settlement_transactions(sender, forward_sender, std::slice::from_ref(&transaction))
-    {
-        warn!("Failed to enqueue Portal settlement transaction: {err}");
-        return;
-    }
-
-    info!(
-        "Enqueued Portal settlement transaction for er_slot={} attempts={} remaining_txs={}",
-        er_slot,
-        *settlement_attempts,
-        pending.remaining_transactions.len(),
-    );
-    *pending_settlement = Some(pending);
+    // Local banking may accept the packet even if leader forwarding is full. Track it
+    // before sending so a partial enqueue cannot create a second signature.
+    pending_settlement
+        .insert(pending)
+        .dispatch(bank, sender, forward_sender, "initial");
 }
 
 fn submit_next_pending_settlement_if_ready(
@@ -454,6 +583,7 @@ fn submit_next_pending_settlement_if_ready(
     sender: &BankingPacketSender,
     forward_sender: Option<&Sender<(BankingPacketBatch, bool)>>,
     pending_settlement: &mut Option<PendingSettlementSubmission>,
+    rpc_fallback: Option<&Sender<SettlementRpcOffer>>,
 ) -> bool {
     let Some(pending) = pending_settlement.as_mut() else {
         return false;
@@ -461,35 +591,11 @@ fn submit_next_pending_settlement_if_ready(
 
     match pending.status(bank) {
         PendingSettlementStatus::Pending => {
+            if let Some(rpc) = rpc_fallback {
+                pending.offer_rpc_if_due(bank, rpc);
+            }
             if pending.should_rebroadcast(bank) {
-                let transaction = pending.current_transaction.clone();
-                match submit_settlement_transactions(
-                    sender,
-                    forward_sender,
-                    std::slice::from_ref(&transaction),
-                ) {
-                    Ok(()) => {
-                        pending.mark_rebroadcasted(bank);
-                        info!(
-                            "Rebroadcast Portal settlement transaction for er_slot={} \
-                             checksum={:?} attempts={} l1_slot={} signatures={:?}",
-                            pending.er_slot,
-                            pending.checksum,
-                            pending.attempts,
-                            bank.slot(),
-                            pending.signatures,
-                        );
-                    }
-                    Err(err) => warn!(
-                        "Failed to rebroadcast Portal settlement transaction for er_slot={} \
-                         checksum={:?} attempts={} l1_slot={} signatures={:?}: {err}",
-                        pending.er_slot,
-                        pending.checksum,
-                        pending.attempts,
-                        bank.slot(),
-                        pending.signatures,
-                    ),
-                }
+                pending.dispatch(bank, sender, forward_sender, "retry");
             } else {
                 debug!(
                     "Portal settlement still unconfirmed for er_slot={} checksum={:?} attempts={} \
@@ -501,13 +607,14 @@ fn submit_next_pending_settlement_if_ready(
         }
         PendingSettlementStatus::Confirmed => {
             info!(
-                "Portal settlement transaction confirmed for er_slot={} checksum={:?} attempts={} \
-                 submitted_l1_slot={} confirmed_l1_slot={} signatures={:?}",
+                "Portal settlement observed phase={} er_slot={} l1_slot={} \
+                 first_submit_l1_slot={} plan_attempt={} signatures={:?} \
+                 outcome=frozen_bank_success",
+                pending.phase,
                 pending.er_slot,
-                pending.checksum,
-                pending.attempts,
-                pending.submitted_l1_slot,
                 bank.slot(),
+                pending.first_submit_l1_slot,
+                pending.attempts,
                 pending.signatures,
             );
             let Some(mut transaction) = pending.pop_next_transaction() else {
@@ -516,31 +623,19 @@ fn submit_next_pending_settlement_if_ready(
             };
             manager.resign_settlement_transaction(&mut transaction, bank.last_blockhash());
             pending.track_transaction(&transaction, bank);
-            if let Err(err) = submit_settlement_transactions(
-                sender,
-                forward_sender,
-                std::slice::from_ref(&transaction),
-            ) {
-                warn!("Failed to enqueue next Portal settlement transaction: {err}");
-                return true;
-            }
-            info!(
-                "Enqueued next Portal settlement transaction for er_slot={} remaining_txs={}",
-                pending.er_slot,
-                pending.remaining_transactions.len(),
-            );
+            pending.dispatch(bank, sender, forward_sender, "next");
             true
         }
         PendingSettlementStatus::Expired => {
             warn!(
-                "Portal settlement transaction expired before confirmation for er_slot={} \
-                 checksum={:?} attempts={} submitted_l1_slot={} current_l1_slot={} \
-                 signatures={:?}; retrying",
+                "Portal settlement observed phase={} er_slot={} l1_slot={} \
+                 first_submit_l1_slot={} plan_attempt={} signatures={:?} \
+                 outcome=frozen_bank_hash_expiry",
+                pending.phase,
                 pending.er_slot,
-                pending.checksum,
-                pending.attempts,
-                pending.submitted_l1_slot,
                 bank.slot(),
+                pending.first_submit_l1_slot,
+                pending.attempts,
                 pending.signatures,
             );
             *pending_settlement = None;
@@ -589,7 +684,7 @@ impl NorthStarService {
         exit: Arc<AtomicBool>,
         er_geyser_config_files: &[std::path::PathBuf],
     ) -> Self {
-        Self::new_with_relay(
+        Self::new_with_options(
             bank_forks,
             receiver,
             cfg,
@@ -597,12 +692,12 @@ impl NorthStarService {
             config,
             exit,
             er_geyser_config_files,
-            None,
+            NorthStarStartup::default(),
         )
     }
 
     // Sonic: Requested modules fail closed; default validators have no relay or credential reads.
-    pub fn new_with_relay(
+    pub(crate) fn new_with_options(
         bank_forks: Arc<std::sync::RwLock<BankForks>>,
         receiver: BankNotificationReceiver,
         cfg: northstar::ManagerConfig,
@@ -610,8 +705,9 @@ impl NorthStarService {
         config: NorthStarServiceConfig,
         exit: Arc<AtomicBool>,
         er_geyser_config_files: &[std::path::PathBuf],
-        vrf_relay_config: Option<&std::path::Path>,
+        startup: NorthStarStartup<'_>,
     ) -> Self {
+        let vrf_relay_config = startup.relay_config;
         #[cfg(not(feature = "vrf-relay"))]
         assert!(
             vrf_relay_config.is_none(),
@@ -674,6 +770,11 @@ impl NorthStarService {
 
         let settlement_sender = config.settlement_sender;
         let settlement_forward_sender = config.settlement_forward_sender;
+        let (settlement_rpc_sender, settlement_rpc_thread) = startup
+            .settlement_genesis
+            .filter(|_| settlement_sender.is_some())
+            .and_then(settlement_rpc::spawn)
+            .unzip();
         let thread_hdl = Builder::new()
             .name("solNorthStar".to_string())
             .spawn(move || {
@@ -863,7 +964,15 @@ impl NorthStarService {
                     }
 
                     // Sonic: Authenticated ingress consumes finalized roots, not event-bank hints.
-                    manager.process_finalized_l1_inputs(&bank_forks.read().unwrap().root_bank());
+                    let root = bank_forks.read().unwrap().root_bank();
+                    let checkpoint_settled = manager.process_finalized_l1_inputs(&root);
+                    #[cfg(not(feature = "vrf-relay"))]
+                    let _ = checkpoint_settled;
+                    #[cfg(feature = "vrf-relay")]
+                    if checkpoint_settled && let Some(relay) = relay_service.as_ref() {
+                        // Checkpoint settlement changes relay eligibility without producing an ER transaction.
+                        relay.notify();
+                    }
 
                     warn_stuck_settlement_if_due(
                         &latest_bank,
@@ -880,6 +989,7 @@ impl NorthStarService {
                             settlement_forward_sender.as_ref(),
                             &mut pending_settlement,
                             &mut settlement_attempts,
+                            settlement_rpc_sender.as_ref(),
                         );
                     }
 
@@ -906,6 +1016,11 @@ impl NorthStarService {
                     manager.mark_synced_through(latest_bank.slot());
                 }
 
+                drop(pending_settlement);
+                drop(settlement_rpc_sender);
+                if let Some(join) = settlement_rpc_thread {
+                    let _ = join.join();
+                }
                 // Relay workers must release their journal before runtime shutdown/resume.
                 #[cfg(feature = "vrf-relay")]
                 drop(relay_service);
@@ -1104,6 +1219,69 @@ mod tests {
     }
 
     #[test]
+    fn regression_forward_pressure_retries_the_same_settlement_before_normal_interval() {
+        let bank = create_processable_test_bank();
+        let payer = Arc::new(Keypair::new());
+        fund_test_payer(&bank, &payer);
+        let transaction = signed_test_transfer(&bank, &payer);
+        let original = bincode::serialize(&transaction).unwrap();
+        let manager = northstar::Manager::new(northstar::ManagerConfig {
+            portal_program_id: Pubkey::new_unique(),
+            manager_account: payer,
+            checkpoint_plan_dir: None,
+        });
+        let (sender, local) = crate::banking_channels::channel_for_test();
+        let (forward, leader) = bounded(1);
+        submit_settlement_transactions(&sender, Some(&forward), std::slice::from_ref(&transaction))
+            .unwrap();
+        local.try_recv().unwrap();
+        let mut pending = None;
+        submit_prepared_settlement(
+            &bank,
+            &sender,
+            Some(&forward),
+            &mut pending,
+            (7, [3; 32], vec![transaction]),
+            1,
+        );
+        assert_eq!(packet_count(&local.try_recv().unwrap()), 1);
+        let tracked = pending
+            .as_ref()
+            .expect("the signed intent must remain pending after a partial enqueue");
+        assert_eq!(
+            bincode::serialize(&tracked.current_transaction).unwrap(),
+            original
+        );
+
+        leader.try_recv().unwrap();
+        let next = Bank::new_from_parent(bank.clone(), SlotLeader::new_unique(), bank.slot() + 1);
+        assert!(submit_next_pending_settlement_if_ready(
+            &manager,
+            &next,
+            &sender,
+            Some(&forward),
+            &mut pending,
+            None,
+        ));
+        let (batch, _) = leader
+            .try_recv()
+            .expect("retry must use the next bank, not the normal rebroadcast interval");
+        assert_eq!(
+            batch.iter().next().unwrap().data(..),
+            Some(original.as_slice())
+        );
+        assert!(submit_next_pending_settlement_if_ready(
+            &manager,
+            &next,
+            &sender,
+            Some(&forward),
+            &mut pending,
+            None,
+        ));
+        assert!(leader.is_empty());
+    }
+
+    #[test]
     fn pending_settlement_waits_for_confirmation_before_duplicate_submission() {
         let bank = create_processable_test_bank();
         let payer = Keypair::new();
@@ -1234,11 +1412,108 @@ mod tests {
             &settlement_sender,
             Some(&forward_sender),
             &mut pending_settlement,
+            None,
         ));
 
         assert_eq!(packet_count(&local_receiver.try_recv().unwrap()), 1);
         assert_eq!(packet_count(&forward_receiver.try_recv().unwrap().0), 1);
         assert_eq!(pending_settlement.unwrap().submitted_l1_slot, bank.slot());
+    }
+
+    #[test]
+    fn pending_settlement_falls_back_to_rpc_with_original_wire() {
+        let bank = create_processable_test_bank();
+        let payer = Arc::new(Keypair::new());
+        fund_test_payer(&bank, &payer);
+        let transaction = signed_test_transfer(&bank, &payer);
+        let original = bincode::serialize(&transaction).unwrap();
+        let manager = northstar::Manager::new(northstar::ManagerConfig {
+            portal_program_id: Pubkey::new_unique(),
+            manager_account: payer,
+            checkpoint_plan_dir: None,
+        });
+        let (sender, local) = crate::banking_channels::channel_for_test();
+        let (forward, leader) = bounded(1);
+        let (rpc, offers) = bounded(1);
+        let mut pending = None;
+        submit_prepared_settlement(
+            &bank,
+            &sender,
+            Some(&forward),
+            &mut pending,
+            (7, [3; 32], vec![transaction]),
+            1,
+        );
+        assert_eq!(
+            local.try_recv().unwrap().iter().next().unwrap().data(..),
+            Some(original.as_slice())
+        );
+        assert_eq!(
+            leader.try_recv().unwrap().0.iter().next().unwrap().data(..),
+            Some(original.as_slice())
+        );
+        assert!(submit_next_pending_settlement_if_ready(
+            &manager,
+            &bank,
+            &sender,
+            Some(&forward),
+            &mut pending,
+            Some(&rpc)
+        ));
+        assert!(offers.is_empty(), "TPU gets the first opportunity");
+        let later = Bank::new_from_parent(bank.clone(), SlotLeader::new_unique(), bank.slot() + 8);
+        assert!(submit_next_pending_settlement_if_ready(
+            &manager,
+            &later,
+            &sender,
+            Some(&forward),
+            &mut pending,
+            Some(&rpc)
+        ));
+        let offer = offers
+            .try_recv()
+            .expect("an unconfirmed, still-valid settlement needs a second delivery path");
+        assert_eq!(bincode::serialize(&offer.transaction).unwrap(), original);
+        assert_eq!(
+            pending.as_ref().unwrap().status(&later),
+            PendingSettlementStatus::Pending
+        );
+        assert!(offer.live.load(Ordering::Acquire));
+        for (elapsed, due) in [(19, false), (20, true), (32, true), (44, false)] {
+            let next = Bank::new_from_parent(
+                bank.clone(),
+                SlotLeader::new_unique(),
+                bank.slot() + elapsed,
+            );
+            assert!(submit_next_pending_settlement_if_ready(
+                &manager,
+                &next,
+                &sender,
+                Some(&forward),
+                &mut pending,
+                Some(&rpc)
+            ));
+            assert_eq!(offers.try_recv().is_ok(), due);
+        }
+        let observed =
+            Bank::new_from_parent(bank.clone(), SlotLeader::new_unique(), bank.slot() + 45);
+        observed.status_cache.write().unwrap().insert(
+            &offer.transaction.message.recent_blockhash,
+            offer.transaction.signatures[0],
+            observed.slot(),
+            Ok(()),
+        );
+        assert!(!submit_next_pending_settlement_if_ready(
+            &manager,
+            &observed,
+            &sender,
+            Some(&forward),
+            &mut pending,
+            Some(&rpc)
+        ));
+        assert!(pending.is_none());
+        assert!(!offer.live.load(Ordering::Acquire));
+        assert!(offers.is_empty());
     }
 
     #[test]

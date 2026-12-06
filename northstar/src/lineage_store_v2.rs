@@ -3,7 +3,7 @@
 
 use {
     crate::{
-        checkpoint_v2::{build_checkpoint_artifact_v2, MAX_CHECKPOINT_TRANSITIONS_V2},
+        checkpoint_v2::{build_checkpoint_artifact_with_state_v2, MAX_CHECKPOINT_TRANSITIONS_V2},
         continuity_v2::{hash_parts, CommittedStateV2, RecordedTransitionV2, TransitionPayloadV2},
     },
     borsh::{BorshDeserialize, BorshSerialize},
@@ -17,6 +17,15 @@ use {
 };
 
 const FORMAT_VERSION: u16 = 3;
+pub(crate) const MAX_QUEUED_TRANSITIONS_V2: usize = 4 * MAX_CHECKPOINT_TRANSITIONS_V2;
+
+fn prefix_len(transitions: &[RecordedTransitionV2]) -> usize {
+    if transitions.len() <= MAX_CHECKPOINT_TRANSITIONS_V2 {
+        return transitions.len();
+    }
+    let next_slot = transitions[MAX_CHECKPOINT_TRANSITIONS_V2].er_slot;
+    transitions[..MAX_CHECKPOINT_TRANSITIONS_V2].partition_point(|step| step.er_slot < next_slot)
+}
 const MAX_CAPSULE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_SETTLEMENT_PLAN_BYTES: usize = 1024 * 1024;
 const CAPSULE_FILE: &str = "lineage-v2.borsh";
@@ -73,10 +82,58 @@ impl LineageCapsuleV2 {
         {
             return Err(invalid("invalid retained transaction cache"));
         }
+        let mut state = self.checkpoint_prefix_state()?;
+        if self.unsealed.len() > MAX_QUEUED_TRANSITIONS_V2
+            || self
+                .unsealed
+                .windows(2)
+                .any(|p| p[0].er_slot > p[1].er_slot)
+        {
+            return Err(invalid("invalid bounded checkpoint backlog"));
+        }
+        if self.unsealed.first().is_some_and(|first| {
+            self.transition_slot_floor()
+                .is_some_and(|slot| first.er_slot <= slot)
+        }) {
+            return Err(invalid("successor overlaps the checkpoint prefix"));
+        }
+        let mut queued = self.unsealed.as_slice();
+        while !queued.is_empty() {
+            let len = prefix_len(queued);
+            let (batch, rest) = queued.split_at(len);
+            let last = batch
+                .last()
+                .ok_or_else(|| invalid("one ER slot exceeds the checkpoint transition limit"))?;
+            state = build_checkpoint_artifact_with_state_v2(&state, last.er_slot, batch)
+                .map_err(invalid)?
+                .1;
+            queued = rest;
+        }
+        if let Some(head) = &self.accepted_head {
+            if self.accepted_state.root().map_err(invalid)? != head.state_root {
+                return Err(invalid("accepted lineage head differs from its snapshot"));
+            }
+        } else if self.accepted_state
+            != CommittedStateV2::new(*self.accepted_state.identity()).map_err(invalid)?
+        {
+            return Err(invalid("nonempty lineage state has no accepted L1 head"));
+        }
+        Ok(state)
+    }
+
+    fn transition_slot_floor(&self) -> Option<u64> {
+        self.sealed
+            .as_ref()
+            .map(|sealed| sealed.er_slot)
+            .into_iter()
+            .chain(self.accepted_head.as_ref().map(|head| head.er_slot))
+            .max()
+    }
+
+    fn checkpoint_prefix_state(&self) -> io::Result<CommittedStateV2> {
         let mut state = self.accepted_state.clone();
         if let Some(sealed) = &self.sealed {
-            if !self.unsealed.is_empty()
-                || sealed.transitions.is_empty()
+            if sealed.transitions.is_empty()
                 || sealed.transitions.len() > MAX_CHECKPOINT_TRANSITIONS_V2
                 || sealed.artifact.is_empty()
                 || hash_parts(&[&sealed.artifact]) != sealed.artifact_hash
@@ -119,34 +176,6 @@ impl LineageCapsuleV2 {
                 state = result;
             }
         }
-        if self.unsealed.len() > MAX_CHECKPOINT_TRANSITIONS_V2 {
-            return Err(invalid("checkpoint transition limit exceeded"));
-        }
-        for transition in &self.unsealed {
-            if self
-                .accepted_head
-                .as_ref()
-                .is_some_and(|head| transition.er_slot <= head.er_slot)
-            {
-                return Err(invalid(
-                    "checkpoint transition does not advance the accepted ER slot",
-                ));
-            }
-            transition.apply(&mut state).map_err(invalid)?;
-        }
-        if let Some(last) = self.unsealed.last() {
-            build_checkpoint_artifact_v2(&self.accepted_state, last.er_slot, &self.unsealed)
-                .map_err(invalid)?;
-        }
-        if let Some(head) = &self.accepted_head {
-            if self.accepted_state.root().map_err(invalid)? != head.state_root {
-                return Err(invalid("accepted lineage head differs from its snapshot"));
-            }
-        } else if self.accepted_state
-            != CommittedStateV2::new(*self.accepted_state.identity()).map_err(invalid)?
-        {
-            return Err(invalid("nonempty lineage state has no accepted L1 head"));
-        }
         Ok(state)
     }
 }
@@ -184,6 +213,7 @@ impl Drop for LineageFileLock {
 pub struct CheckpointLineageStoreV2 {
     directory: PathBuf,
     capsule: LineageCapsuleV2,
+    working_state: CommittedStateV2,
     poisoned: bool,
     _lock: LineageFileLock,
 }
@@ -258,7 +288,6 @@ impl CheckpointLineageStoreV2 {
             if borsh::to_vec(&capsule).map_err(invalid)? != payload {
                 return Err(invalid("noncanonical lineage capsule"));
             }
-            capsule.working_state()?;
             capsule
         } else if established || has_snapshot || onchain_head.is_some() {
             return Err(invalid("established lineage state is missing"));
@@ -273,9 +302,11 @@ impl CheckpointLineageStoreV2 {
                 processed_transactions: std::collections::BTreeMap::new(),
             }
         };
+        let working_state = capsule.working_state()?;
         let mut store = Self {
             directory: directory.to_path_buf(),
             capsule,
+            working_state,
             poisoned: false,
             _lock: lock,
         };
@@ -374,13 +405,27 @@ impl CheckpointLineageStoreV2 {
     }
 
     pub fn working_state(&self) -> io::Result<CommittedStateV2> {
-        self.capsule.working_state()
+        Ok(self.working_state.clone())
+    }
+
+    #[cfg(feature = "vrf-relay")]
+    pub(crate) fn working_state_ref(&self) -> &CommittedStateV2 {
+        &self.working_state
     }
     pub fn sealed(&self) -> Option<&SealedCheckpointV2> {
         self.capsule.sealed.as_ref()
     }
     pub fn unsealed(&self) -> &[RecordedTransitionV2] {
         &self.capsule.unsealed
+    }
+    pub(crate) fn next_checkpoint_transitions(&self) -> &[RecordedTransitionV2] {
+        &self.unsealed()[..prefix_len(self.unsealed())]
+    }
+    #[cfg(any(test, feature = "checkpoint-continuity-v2"))]
+    pub(crate) fn sealed_state(&self) -> io::Result<Option<CommittedStateV2>> {
+        self.sealed()
+            .map(|_| self.capsule.checkpoint_prefix_state())
+            .transpose()
     }
     pub fn pending_transitions(&self) -> &[RecordedTransitionV2] {
         self.capsule
@@ -400,25 +445,67 @@ impl CheckpointLineageStoreV2 {
             .map(|(slot, wire)| (*slot, wire.as_slice()))
     }
 
+    pub(crate) fn admission_capacity(&self, er_slot: u64) -> usize {
+        if self.poisoned
+            || self
+                .sealed()
+                .is_some_and(|sealed| sealed.settlement_plan.is_none())
+            || self
+                .capsule
+                .transition_slot_floor()
+                .is_some_and(|floor| er_slot <= floor)
+        {
+            return 0;
+        }
+        let limit = if self.sealed().is_some() {
+            MAX_QUEUED_TRANSITIONS_V2
+        } else {
+            MAX_CHECKPOINT_TRANSITIONS_V2
+        };
+        let remaining = limit.saturating_sub(self.unsealed().len());
+        if self
+            .unsealed()
+            .last()
+            .is_some_and(|step| step.er_slot == er_slot)
+        {
+            let same_slot = self
+                .unsealed()
+                .iter()
+                .rev()
+                .take_while(|step| step.er_slot == er_slot)
+                .count();
+            remaining.min(MAX_CHECKPOINT_TRANSITIONS_V2.saturating_sub(same_slot))
+        } else {
+            remaining
+        }
+    }
+
     pub fn append(&mut self, transition: RecordedTransitionV2) -> io::Result<()> {
         self.append_batch(vec![transition])
     }
 
     pub fn append_batch(&mut self, transitions: Vec<RecordedTransitionV2>) -> io::Result<()> {
-        if transitions.is_empty() {
+        let Some(earliest_slot) = transitions.iter().map(|step| step.er_slot).min() else {
             return Ok(());
+        };
+        if self
+            .capsule
+            .transition_slot_floor()
+            .is_some_and(|slot| earliest_slot <= slot)
+            && self
+                .sealed()
+                .is_none_or(|sealed| sealed.settlement_plan.is_some())
+        {
+            return Err(invalid(
+                "checkpoint transition does not advance the prefix ER slot",
+            ));
         }
-        if self.capsule.sealed.is_some()
-            || self
-                .capsule
-                .unsealed
-                .len()
-                .checked_add(transitions.len())
-                .is_none_or(|length| length > MAX_CHECKPOINT_TRANSITIONS_V2)
+        if transitions.len() > MAX_CHECKPOINT_TRANSITIONS_V2
+            || transitions.len() > self.admission_capacity(earliest_slot)
         {
             return Err(io::Error::new(
                 io::ErrorKind::WouldBlock,
-                "checkpoint is sealed or full",
+                "checkpoint admission window is closed or full",
             ));
         }
         let mut state = self.working_state()?;
@@ -476,6 +563,13 @@ impl CheckpointLineageStoreV2 {
             return Err(invalid("sealed artifact identity differs"));
         }
         let mut next = self.capsule.clone();
+        let len = self.next_checkpoint_transitions().len();
+        if len == 0 || decoded.pages.len() != len {
+            return Err(invalid(
+                "checkpoint does not consume exactly the next queue prefix",
+            ));
+        }
+        let transitions = next.unsealed.drain(..len).collect();
         next.sealed = Some(SealedCheckpointV2 {
             checkpoint,
             er_slot,
@@ -483,7 +577,7 @@ impl CheckpointLineageStoreV2 {
             artifact_hash: hash_parts(&[&artifact]),
             artifact,
             base: next.accepted_state.clone(),
-            transitions: std::mem::take(&mut next.unsealed),
+            transitions,
             settlement_plan: None,
             accepted: false,
         });
@@ -538,7 +632,8 @@ impl CheckpointLineageStoreV2 {
         if self.capsule.accepted_head.as_ref() == Some(&head) {
             return Ok(());
         }
-        let state = self.working_state()?;
+        // The L1 head can authenticate the sealed prefix, never the live successor.
+        let state = self.capsule.checkpoint_prefix_state()?;
         let sealed = self
             .capsule
             .sealed
@@ -588,12 +683,13 @@ impl CheckpointLineageStoreV2 {
             .sequence
             .checked_add(1)
             .ok_or_else(|| invalid("lineage sequence exhausted"))?;
-        next.working_state()?;
+        let working_state = next.working_state()?;
         if let Err(error) = self.install(&next) {
             self.poisoned = true;
             return Err(error);
         }
         self.capsule = next;
+        self.working_state = working_state;
         Ok(())
     }
 

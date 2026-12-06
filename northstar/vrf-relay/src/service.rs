@@ -43,6 +43,7 @@ pub(crate) trait RequestProver: Send {
         address: &Pubkey,
         account: &Account,
         request: &Request,
+        observation_slot: u64,
     ) -> Result<Option<ProvedRequest>>;
     fn validate_receipt(&self, record: &Record) -> Result<()>;
 }
@@ -261,9 +262,9 @@ impl Worker {
         source: std::sync::Arc<dyn CommitmentSource>,
     ) -> Result<Self> {
         settings.validate()?;
-        let (settings, remote) = settings.into_parts();
+        let (settings, remote, confirmed) = settings.into_parts();
         let rpc = Self::checked_rpc(&settings)?;
-        let prover = RemoteProver::open(&settings, remote, source)?;
+        let prover = RemoteProver::open(&settings, remote, source, confirmed)?;
         Self::open_inner(settings, rpc, Box::new(prover))
     }
     fn checked_rpc(settings: &Settings) -> Result<Rpc> {
@@ -629,7 +630,10 @@ impl Worker {
             if stop() {
                 return Ok(());
             }
-            let Some(proved) = self.prover.prove(&address, &observed, &request)? else {
+            let Some(proved) = self
+                .prover
+                .prove(&address, &observed, &request, account_slot)?
+            else {
                 continue;
             };
             if stop() {

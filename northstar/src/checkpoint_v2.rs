@@ -69,6 +69,15 @@ pub fn build_checkpoint_artifact_v2(
     er_slot: u64,
     transitions: &[RecordedTransitionV2],
 ) -> Result<CheckpointArtifactV2, ArtifactErrorV2> {
+    build_checkpoint_artifact_with_state_v2(base, er_slot, transitions)
+        .map(|(artifact, _)| artifact)
+}
+
+pub(crate) fn build_checkpoint_artifact_with_state_v2(
+    base: &CommittedStateV2,
+    er_slot: u64,
+    transitions: &[RecordedTransitionV2],
+) -> Result<(CheckpointArtifactV2, CommittedStateV2), ArtifactErrorV2> {
     if transitions.is_empty()
         || transitions.len() > MAX_CHECKPOINT_TRANSITIONS_V2
         || er_slot == 0
@@ -210,7 +219,7 @@ pub fn build_checkpoint_artifact_v2(
         pages,
     };
     artifact.checkpoint.da_commitment = hash_parts(&[b"northstar-da-v2", &encode(&artifact)?]);
-    Ok(artifact)
+    Ok((artifact, state))
 }
 
 pub fn checkpoint_binding_hash_v2(

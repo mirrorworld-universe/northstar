@@ -168,7 +168,6 @@ impl SlotAdvancer {
             bank_forks.read().unwrap().root()
         );
         drop(initial_bank);
-        let mut retired_banks = Vec::new();
 
         while !exit.load(Ordering::Relaxed) {
             thread::sleep(config.slot_duration);
@@ -291,31 +290,11 @@ impl SlotAdvancer {
             *optimistically_confirmed_bank.write().unwrap() = OptimisticallyConfirmedBank {
                 bank: frozen_bank.clone(),
             };
-
-            retired_banks.extend(removed_banks);
-            let mut removable_slots = Vec::new();
-            retired_banks.retain(|bank| {
-                if Arc::strong_count(bank) == 1 {
-                    removable_slots.push((bank.slot(), bank.bank_id()));
-                    false
-                } else {
-                    true
-                }
-            });
-            removable_slots.retain(|(_, bank_id)| {
-                frozen_bank
-                    .rc
-                    .accounts
-                    .accounts_db
-                    .accounts_cache
-                    .contains(*bank_id)
-            });
-            if !removable_slots.is_empty() {
-                // Sonic: AccountsDb cache entries outlive BankForks membership while RPC
-                // requests still hold the removed bank. Purging sooner makes those snapshots
-                // fall through to stale L1 ancestors.
-                frozen_bank.remove_unrooted_slots(&removable_slots);
+            if let Some(history) = &er_history_store {
+                history.notify_confirmed_slot_published(current_bank_slot);
             }
+
+            drop(removed_banks); // Release outside the bank locks; outstanding RPC reads retain their bank.
 
             debug!(
                 "SlotAdvancer: advanced to slot {}, new blockhash {}",

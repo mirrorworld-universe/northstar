@@ -86,6 +86,33 @@ class RelayProfileTests(unittest.TestCase):
             changed=copy.deepcopy(current);changed['configuration']['signer']['historical_policy_sha256']=history
             with self.subTest(history=history),self.assertRaises(ValueError):self.validate(changed,identity)
 
+    def test_confirmed_cutover_changes_only_the_mode(self):
+        previous,identity=self.fixture()
+        previous['configuration']['signer']['retained_policy']={
+            'policy_sha256':'88'*32,'coordinator_programdata_sha256':'99'*32}
+        previous['retained_upgrade_receipt_sha256']='77'*32
+        current=copy.deepcopy(previous)
+        current['configuration']['version']=2
+        current['confirmed_signer']={'source_revision':'1'*40,'binary_sha256':'2'*64,'unit_sha256':'3'*64,'pid':123}
+        self.assertEqual(relay.settled_projection(current),previous)
+        self.assertEqual(self.validate(current,identity),current['configuration'])
+        self.assertFalse(relay.retained_transition(previous,current))
+        self.assertTrue(relay.retained_transition(current,current))
+        digest,commitment=relay.expected_signer(current)
+        self.assertEqual(commitment,'trusted_er_confirmed')
+        self.assertEqual(digest,hashlib.sha256(b'northstar-vrf-confirmed-er-policy-v1\0'+b'44'*32+b'http://127.0.0.1:8910/').hexdigest())
+        for old,new in ((None,current),(current,previous)):
+            with self.assertRaises(ValueError):relay.retained_transition(old,new)
+        changed=copy.deepcopy(current);changed['configuration']['worker']['max_records']=127
+        with self.assertRaises(ValueError):relay.retained_transition(previous,changed)
+        changed=copy.deepcopy(current);del changed['confirmed_signer']
+        with self.assertRaises(ValueError):self.validate(changed,identity)
+        changed=copy.deepcopy(current);changed['confirmed_signer']['relay_source_revision']='a'*40
+        self.assertEqual(self.validate(changed,identity),changed['configuration'])
+        self.assertFalse(relay.retained_transition(current,changed))
+        changed['confirmed_signer']['binary_sha256']='b'*64
+        with self.assertRaises(ValueError):relay.retained_transition(current,changed)
+
     def test_active_profile_changes_require_an_explicit_retained_handoff(self):
         previous,identity=self.fixture();changed=copy.deepcopy(previous)
         changed['configuration']['worker']['coordinator_programdata_sha256']='55'*32

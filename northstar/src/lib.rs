@@ -63,6 +63,21 @@ pub use crate::{
 
 const DEFAULT_ER_SLOT_DURATION_MS: u64 = 50;
 const DEFAULT_CHECKPOINT_CHALLENGE_WINDOW_SLOTS: u64 = 10;
+
+/// Classify a locally built settlement instruction for correlation with its L1 receipt.
+pub fn settlement_instruction_kind(data: &[u8]) -> &'static str {
+    use northstar_portal::PortalInstruction;
+    match borsh::from_slice::<PortalInstruction>(data) {
+        Ok(PortalInstruction::ProposeCheckpoint(_)) => "propose",
+        Ok(PortalInstruction::CommitCheckpoint(_)) => "commit",
+        Ok(PortalInstruction::ProposeCheckpointV2(_)) => "propose_v2",
+        Ok(PortalInstruction::CommitCheckpointV2(_)) => "commit_v2",
+        Ok(PortalInstruction::BeginSettlement(_)) => "begin",
+        Ok(PortalInstruction::FinishSettlement(_)) => "finish",
+        Ok(PortalInstruction::WriteSettlementChunk(_)) => "write_chunk",
+        _ => "other",
+    }
+}
 pub const DEFAULT_ER_SLOT_DURATION: Duration = Duration::from_millis(DEFAULT_ER_SLOT_DURATION_MS);
 pub(crate) const DEFAULT_ER_TRANSACTION_MAX_AGE: usize = (solana_clock::MAX_PROCESSING_AGE
     * solana_clock::DEFAULT_MS_PER_SLOT as usize)
@@ -545,9 +560,17 @@ impl Manager {
         self.runtime.as_ref().map(|r| r.session_pda())
     }
 
-    pub fn process_finalized_l1_inputs(&self, _bank: &Bank) {
+    /// Process authenticated L1 inputs. Returns true only when the durable V2
+    /// checkpoint advances through settlement and the runtime remains usable.
+    pub fn process_finalized_l1_inputs(&self, _bank: &Bank) -> bool {
         #[cfg(feature = "checkpoint-continuity-v2")]
-        self.process_finalized_continuity_inputs(_bank);
+        {
+            self.process_finalized_continuity_inputs(_bank)
+        }
+        #[cfg(not(feature = "checkpoint-continuity-v2"))]
+        {
+            false
+        }
     }
 
     /// Compute current ER-vs-L1 state diff/hash, if runtime exists.
@@ -617,20 +640,56 @@ impl Manager {
     /// testing does not burn SOL on empty Begin/Finish transactions.
     pub fn settlement_plan(&self) -> Option<SettlementPlan> {
         let runtime = self.runtime.as_ref()?;
+        #[cfg(feature = "checkpoint-continuity-v2")]
+        if let Some(store) = runtime.lineage_store_v2() {
+            // Once the successor is writable, the live overlay is no longer the sealed prefix.
+            match store.lock().unwrap().settlement_plan() {
+                Ok(Some(plan)) => return Some(plan),
+                Ok(None) => (),
+                Err(error) => {
+                    runtime.quarantine_checkpoint("checkpoint_lineage_recovery_failed");
+                    warn!("Retained settlement plan could not be read: {error}");
+                    return None;
+                }
+            }
+        }
         let session_pda = (*runtime.session_pda().read().unwrap())?;
-        let diff = runtime.state_diff_from_l1();
         let checkpoint = runtime.checkpoint_artifact_v1();
         let continuity = runtime.checkpoint_artifact_v2();
-        let er_slot = continuity.as_ref().map_or_else(
-            || {
+        #[cfg(feature = "checkpoint-continuity-v2")]
+        let sealed = if continuity.is_some() {
+            match runtime.sealed_settlement_inputs(session_pda) {
+                Ok(Some(inputs)) => Some((
+                    inputs.er_slot,
+                    inputs.diff,
+                    inputs.delegated,
+                    inputs.receipts,
+                )),
+                result => {
+                    runtime.quarantine_checkpoint("checkpoint_lineage_recovery_failed");
+                    warn!("Sealed settlement inputs unavailable: {:?}", result.err());
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
+        let live_settlement_inputs = || {
+            (
                 checkpoint.as_ref().map_or_else(
                     || runtime.bank().slot(),
                     |artifact| artifact.checkpoint.er_slot,
-                )
-            },
-            |artifact| artifact.checkpoint.er_slot,
-        );
-        let receipt_balances = runtime.settlement_receipt_balances(session_pda);
+                ),
+                runtime.state_diff_from_l1(),
+                runtime.delegated_accounts(),
+                runtime.settlement_receipt_balances(session_pda),
+            )
+        };
+        #[cfg(feature = "checkpoint-continuity-v2")]
+        let (er_slot, diff, delegated, receipt_balances) =
+            sealed.unwrap_or_else(live_settlement_inputs);
+        #[cfg(not(feature = "checkpoint-continuity-v2"))]
+        let (er_slot, diff, delegated, receipt_balances) = live_settlement_inputs();
         #[cfg(not(feature = "checkpoint-continuity-v2"))]
         let token_withdrawals = runtime.settlement_token_withdrawals(er_slot);
         #[cfg(feature = "checkpoint-continuity-v2")]
@@ -646,13 +705,12 @@ impl Manager {
         } else {
             runtime.settlement_token_withdrawals(er_slot)
         };
-        let mut plan = build_settlement_plan(
-            &diff,
-            &runtime.delegated_accounts(),
-            er_slot,
-            receipt_balances,
-        )
-        .or_else(|| {
+        let build_plan = if continuity.is_some() {
+            settlement::build_continuity_settlement_plan
+        } else {
+            build_settlement_plan
+        };
+        let mut plan = build_plan(&diff, &delegated, er_slot, receipt_balances).or_else(|| {
             (!token_withdrawals.is_empty() || checkpoint.is_some() || continuity.is_some()).then(
                 || SettlementPlan {
                     er_slot,

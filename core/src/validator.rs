@@ -1455,7 +1455,7 @@ impl Validator {
             // Sonic: Create NorthStar service if portal is provided
             let northstar_service_opt = config.portal.map(|portal_program_id| {
                 // Sonic: ER has an independent Geyser service and slot namespace.
-                crate::northstar_service::NorthStarService::new_with_relay(
+                crate::northstar_service::NorthStarService::new_with_options(
                     bank_forks.clone(),
                     bank_notifications_for_northstar_recv
                         .expect("northstar receiver must exist when portal is set"),
@@ -1482,7 +1482,10 @@ impl Validator {
                     },
                     exit.clone(),
                     &config.er_geyser_plugin_config_files,
-                    config.vrf_relay_config.as_deref(),
+                    crate::northstar_service::NorthStarStartup {
+                        relay_config: config.vrf_relay_config.as_deref(),
+                        settlement_genesis: config.expected_genesis_hash,
+                    },
                 )
             });
 
