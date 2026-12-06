@@ -22,12 +22,14 @@ class ReadinessTest(unittest.TestCase):
             "commitment": "finalized_portal_checkpoint_membership",
             "arbitrary_alpha": False,
         }
-        configs = {
+        self.configs = {
             "/etc/northstar/relay.json": {
+                "version": 1,
                 "signer": {"bearer_token_file": str(token_file), "policy_sha256": "reviewed-policy"},
                 "worker": {"vrf_public_key": "expected-key"},
             },
             "/etc/northstar/signer.json": {
+                "version": 1,
                 "bearer_token_file": str(token_file),
                 "policy": {"vrf_public_key": "expected-key"},
             },
@@ -35,8 +37,8 @@ class ReadinessTest(unittest.TestCase):
         read_bytes = Path.read_bytes
 
         def read(path):
-            if str(path) in configs:
-                return json.dumps(configs[str(path)]).encode()
+            if str(path) in self.configs:
+                return json.dumps(self.configs[str(path)]).encode()
             return read_bytes(path)
 
         self.enterContext(patch.object(Path, "read_bytes", read))
@@ -60,6 +62,13 @@ class ReadinessTest(unittest.TestCase):
         self.info["policy_sha256"] = "different-policy"
         with contextlib.redirect_stderr(io.StringIO()), patch.object(healthcheck, "rpc") as rpc:
             self.assertEqual(healthcheck.main("validator"), 1)
+        rpc.assert_not_called()
+
+    def test_settled_reference_rejects_confirmed_relay_configuration(self):
+        self.configs["/etc/northstar/relay.json"]["version"] = 2
+        with contextlib.redirect_stderr(io.StringIO()), patch.object(healthcheck, "rpc", side_effect=["ok", 123]) as rpc:
+            self.assertEqual(healthcheck.main("validator"), 1)
+        self.request.assert_not_called()
         rpc.assert_not_called()
 
     def test_failed_probe_hides_credential(self):

@@ -3,8 +3,8 @@
 This is the infrastructure handoff for the deployed continuity-v2 Ephemeral
 Rollup (ER) and its on-chain VRF callbacks. It describes the services and their
 boundaries, not an installation procedure. The [Compose reference](../deploy/er-stack/README.md)
-is not the hosted deployment. It does not provision ingress, the L1 event
-stream, or monitoring.
+is a settled-witness example, not the hosted `trusted_er_confirmed` deployment.
+It does not provision ingress, the L1 event stream, or monitoring.
 
 ## Runtime topology
 
@@ -14,7 +14,7 @@ flowchart TB
     edge["Approved client ingress"]
     subgraph host["Devnet runtime host"]
         native["Northstar Native: Agave L1 node, ER and VRF relay"]
-        signer["VRF request signer: separate process and user"]
+        signer["VRF request signer: separate process"]
         geyser["L1 Geyser / SSE: plugin inside Native"]
     end
     chain["Solana devnet: Portal, SessionV2 and token bridge"]
@@ -22,8 +22,9 @@ flowchart TB
     app --> edge
     edge -->|Separate L1 and ER RPC routes| native
     native <-->|L1 sync, checkpoints and settlement| chain
-    native <-->|Loopback: membership witness and VRF proof| signer
-    signer -->|Read finalized Portal state| authority
+    native <-->|Loopback: confirmed request binding and VRF proof| signer
+    signer -->|Reread request at ER confirmed| native
+    signer -->|Read finalized L1 session and program bindings| authority
     authority --> chain
     native -->|L1 events| geyser
     geyser -->|L1 event stream| edge
@@ -53,19 +54,22 @@ flowchart TB
 
 1. The app sends a request on ER. A confirmed ER receipt is local acknowledgement,
    not L1 settlement or authorization to sign.
-2. The Native relay finds the request in the accepted ER lineage and sends an
-   exact checkpoint membership witness to the signer over authenticated loopback.
-   The signer checks the pinned session, program identities and policy, and
-   independently verifies membership in a **settled Portal checkpoint on
-   finalized L1**. If that check cannot pass, there is no local signing fallback.
+2. The Native relay finds the pending request in the bounded live ER lineage,
+   including unsettled successors. It sends its address, minimum observation slot
+   and request-data hash over authenticated loopback. The signer rereads the exact
+   request from the pinned ER RPC at `confirmed` and checks the L1 session and
+   program bindings. It trusts this ER's confirmation; it does not wait for the
+   request's L1 checkpoint. There is no local signing fallback.
 3. Native uses the fulfillment wallet to submit the proof on ER. The Coordinator
    invokes the Bai verifier and then the allowed consumer callback on ER. The
    completion check is a successful ER receipt, matching output and a closed
    request. That does not establish L1 settlement of the callback result.
 
-Allow for checkpoint settlement, L1 finality and delivery in request deadlines.
-The standalone L1 coin-flip worker and off-chain HTTP VRF API are separate
-profiles; neither is the ER signer's endpoint or fallback.
+Allow for admission, processing and delivery in request deadlines. A full or
+unavailable checkpoint queue can still refuse ER writes even though proof signing
+no longer waits for L1 coverage. The older settled profile, used by the Compose
+reference, waits for finalized L1 settlement before proving. The L1 coin-flip
+worker and off-chain HTTP VRF API are separate; neither is a fallback.
 
 ## Network and state boundaries
 
@@ -77,7 +81,7 @@ actual bindings against the retained release before provisioning ingress.
 | Native L1 JSON-RPC `8899/TCP`, PubSub `8900/TCP` | Loopback backends. If served to clients, proxy as L1, not ER. Size index and history retention for the workload. |
 | ER JSON-RPC `8910/TCP`, PubSub `8911/TCP`, TPU `8912/UDP` | Native binds wildcard addresses. Expose only through approved proxy paths or allowlists; enable TPU ingress only if needed. |
 | L1 Geyser SSE `9101/TCP` | Release-managed listener binds wildcard and provides no TLS or client authentication. Restrict reachability; configure TLS, access control, and reconnect/backfill with the L1 RPC. |
-| VRF signer `127.0.0.1:9030/TCP` | Bearer-authenticated Native-to-signer traffic only. Do not expose it at the edge. Signer egress uses the pinned `https://api.devnet.solana.com/` authority, not Native's own RPC. |
+| VRF signer loopback HTTP | Bearer-authenticated Native-to-signer traffic only. Verify the configured port; `9030` is the Compose example. Do not expose it at the edge. The confirmed signer reads Native's loopback ER plus the pinned independent Solana devnet L1 RPC. |
 
 Size durable SSD storage for the L1 ledger, snapshots and indexes. Preserve ER
 lineage, checkpoint plans, unsettled state, relay delivery journal, and signer
@@ -108,23 +112,24 @@ For the infrastructure handoff, cover:
   settlement progress, quarantine, storage headroom and fsync errors. ER history
   is transaction-driven; missing empty ER blocks is not a liveness failure.
 - **VRF and events:** privately check authenticated signer `/v1/info` against the
-  expected policy and key. Observe pending request age, expiry, delivery failures,
-  fulfiller balance and signer capacity. Keep credentials out of metrics and logs.
+  expected mode, policy and key. Observe pending request age, expiry, delivery
+  failures, fulfiller balance and signer capacity. Keep credentials out of metrics and logs.
   Check SSE delivery through ingress, not just `/health`. SSE replay is in memory;
   clients must reconnect and backfill from L1 RPC after a gap.
 - **Qualification and recovery:** set owners, alert thresholds and retention; choose
-  a budgeted, authorized ER callback canary. Measure ER acknowledgement, L1
-  eligibility, and ER callback completion separately. Compare exact release and
+  a budgeted, authorized ER callback canary. Measure ER acknowledgement, ER
+  callback completion and eventual L1 coverage separately. Compare exact release and
   policy bindings before restarting after an incident; stop and reconcile unknown
   outcomes rather than replaying a release or deleting state.
 
 ## Evidence and detailed references
 
-- The [retained Native upgrade](https://github.com/mirrorworld-universe/northstar/actions/runs/44652164641)
-  reports L1 SSE readiness and the retained ER relay. A [separate SDK callback qualification](https://github.com/mirrorworld-universe/vrf-oracle/actions/runs/44737231261)
-  on the same Native revision verified the on-chain VRF verifier invocation,
-  matching output, and request closure. Neither result establishes soak or SP1
-  qualification.
+- [Confirmed-mode rollout and proof contract](https://github.com/mirrorworld-universe/vrf-oracle/pull/146),
+  [Native successor checkpoint queue](https://github.com/mirrorworld-universe/northstar/pull/309),
+  and [the SDK finalized ER observer](https://github.com/mirrorworld-universe/NorthStarSDK/pull/39).
+- Historical settled-mode evidence: [Native SSE and relay readiness](https://github.com/mirrorworld-universe/northstar/actions/runs/44652164641)
+  and [separate SDK callback qualification](https://github.com/mirrorworld-universe/vrf-oracle/actions/runs/44737231261).
+  Neither qualifies Compose, sustained load, or SP1.
 - [Native rollout and recovery](../../.github/scripts/continuity-v2-rollout.md),
   [VRF relay](../vrf-relay/README.md), and the
   [signer rollout](https://github.com/mirrorworld-universe/vrf-oracle/blob/main/deploy/ISOLATED-ER.md)

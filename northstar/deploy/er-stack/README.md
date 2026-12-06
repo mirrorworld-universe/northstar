@@ -3,15 +3,18 @@
 For the deployed topology, service boundaries, and monitoring handoff, start with
 [Northstar devnet ER architecture](../../docs/devnet-er-architecture.md).
 
-This stack uses the deployed **ER callback path**: Native discovers requests in its
-accepted continuity-v2 lineage. The separate request signer checks finalized
-Portal checkpoint membership against the independent Solana devnet L1 RPC and
-returns a VRF proof. The Native relay submits fulfillment to ER; the Coordinator
-verifies the proof and calls the allowed consumer on ER. This is neither the
-standalone L1 coin-flip worker nor the public HTTP VRF API.
+This container example stages the **settled-witness reference profile**, not
+shared devnet's active `trusted_er_confirmed` profile. The reference signer
+checks finalized, settled Portal checkpoint membership on independent Solana
+devnet L1 before returning a proof. Native submits fulfillment on ER; the
+Coordinator verifies the proof and invokes the allowed consumer. The L1 coin-flip
+worker and off-chain HTTP VRF API are separate.
 
-The hosted qualification reports linked in the architecture document do not
-qualify this container setup, callback-result L1 settlement, or SP1 verification.
+The Compose dependency starts the settled signer before Native. Do not copy the
+live confirmed-ER profile into this example: its signer requires the matching ER
+RPC to be up and an existing admissions journal at startup. Use the guarded live
+rollout for that profile. Hosted reports do not qualify these containers,
+callback-result L1 settlement, or SP1 verification.
 
 ## Services and custody
 
@@ -92,8 +95,9 @@ linkage against the selected base and driver, not just on the build host.
 Use a **devnet continuity-v2 profile approved for this host**: Portal and
 deployed ProgramData hashes, SessionV2 and context, Coordinator, Bai verifier,
 allowed consumer, VRF public key, and the dedicated fulfiller.
-`config/*.example.json` shows the config shapes and container paths. Fill
-`relay.json` and `signer.json` from the same approved handoff, not from guessed
+`config/*.example.json` shows the settled (`version: 1`) config shapes and
+container paths. Fill `relay.json` and `signer.json` from the same approved
+settled-profile handoff, not from guessed
 policy values.
 Copy its signer policy digest from the handoff. Preserve any retained/historical
 policy bindings. Change only credential and state paths to the container paths;
@@ -150,11 +154,13 @@ docker compose logs --tail=50 validator vrf-oracle
 Compose waits for the signer's authenticated `/v1/info` before starting Native.
 Native readiness checks that same signer's pinned policy digest, L1 `getHealth`,
 and ER `getSlot`. A startup wait timeout does not roll back containers; inspect
-the existing processes and logs. These are readiness checks only. Follow the existing
-[isolated ER qualification runbook](https://github.com/mirrorworld-universe/vrf-oracle/blob/main/deploy/ISOLATED-ER.md)
-for an approved fresh request; check successful Coordinator/verifier/consumer
-instructions on ER, matching output, and request closure. No program deployment,
-funding, delegation or request submission is automated here.
+the existing processes and logs. These are readiness checks only. The hosted
+[isolated ER runbook](https://github.com/mirrorworld-universe/vrf-oracle/blob/main/deploy/ISOLATED-ER.md)
+describes the callback evidence to collect; its workflows operate on the managed
+runner, not these containers. For an authorized test on this host, check the
+original request, successful Coordinator/verifier/consumer instructions on ER,
+matching output and request closure. No program deployment, funding, delegation
+or request submission is automated here.
 
 Start and test the separate proof lab when the GPU and cache are ready:
 

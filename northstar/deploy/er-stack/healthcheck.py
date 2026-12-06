@@ -42,6 +42,8 @@ def signer_info(bearer_file, public_key, policy_digest=None):
 
 def validator():
     config = json.loads(Path("/etc/northstar/relay.json").read_bytes())
+    if config["version"] != 1:
+        return False
     remote = config["signer"]
     if not signer_info(
         remote["bearer_token_file"], config["worker"]["vrf_public_key"], remote["policy_sha256"]
@@ -53,7 +55,9 @@ def validator():
 
 def signer():
     config = json.loads(Path("/etc/northstar/signer.json").read_bytes())
-    return signer_info(config["bearer_token_file"], config["policy"]["vrf_public_key"])
+    return config["version"] == 1 and signer_info(
+        config["bearer_token_file"], config["policy"]["vrf_public_key"]
+    )
 
 
 def main(role):
