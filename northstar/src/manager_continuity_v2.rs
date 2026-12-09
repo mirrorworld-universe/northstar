@@ -220,6 +220,16 @@ impl Manager {
                     })]
                 }
                 CheckpointStatus::Committed => {
+                    // Commit closes the challenge window, but Portal independently gates BeginSettlement.
+                    if frame.base.settlement_status != SettlementStatus::InProgress
+                        && bank.slot()
+                            < frame
+                                .base
+                                .last_settled_l1_slot
+                                .saturating_add(frame.base.settlement_interval_slots)
+                    {
+                        return Ok(None);
+                    }
                     let accumulator =
                         if frame.base.settlement_status == SettlementStatus::InProgress {
                             if frame.base.settlement_er_slot != plan.er_slot
