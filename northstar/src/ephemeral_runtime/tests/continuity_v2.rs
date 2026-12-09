@@ -20,6 +20,10 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
+        Self::with_settlement_interval(10)
+    }
+
+    fn with_settlement_interval(settlement_interval_slots: u64) -> Self {
         agave_logger::setup_with_default("info");
         let (parent, forks, _, authority) =
             crate::portal_e2e_tests::setup_bank_with_portal_id(PORTAL_PROGRAM_ID);
@@ -44,7 +48,7 @@ impl Fixture {
                         ttl_slots: 10_000,
                         fee_cap: 1_000,
                         validator: manager.pubkey(),
-                        settlement_interval_slots: 10,
+                        settlement_interval_slots,
                     },
                     l1_genesis: [1; 32],
                     profile: [2; 32],
@@ -1191,7 +1195,7 @@ fn regression_v2_manager_resume_never_initializes_missing_lineage() {
 
 #[test]
 fn regression_v2_manager_proposes_the_durable_continuity_artifact() {
-    let fixture = Fixture::new();
+    let fixture = Fixture::with_settlement_interval(75);
     let directory = tempfile::tempdir().unwrap();
     let mut manager = crate::Manager::new(crate::ManagerConfig {
         portal_program_id: PORTAL_PROGRAM_ID,
@@ -1214,7 +1218,7 @@ fn regression_v2_manager_proposes_the_durable_continuity_artifact() {
         .as_ref()
         .unwrap()
         .seal_checkpoint_if_nonempty());
-    let bank = Bank::new_from_parent(fixture.parent.clone(), SlotLeader::default(), 100);
+    let bank = Bank::new_from_parent(fixture.parent.clone(), SlotLeader::default(), 20);
     let first = manager
         .runtime
         .as_ref()
@@ -1234,19 +1238,23 @@ fn regression_v2_manager_proposes_the_durable_continuity_artifact() {
     for transaction in transactions {
         bank.process_transaction(&transaction).unwrap();
     }
-    let bank = Bank::new_from_parent(
-        Arc::new(bank),
-        SlotLeader::default(),
-        101 + crate::DEFAULT_CHECKPOINT_CHALLENGE_WINDOW_SLOTS,
-    );
+    let after_challenge = bank.slot() + crate::DEFAULT_CHECKPOINT_CHALLENGE_WINDOW_SLOTS + 1;
+    let bank = Bank::new_from_parent(Arc::new(bank), SlotLeader::default(), after_challenge);
     let (_, _, transactions) = manager
         .settlement_transactions_if_due(&bank, bank.last_blockhash())
         .unwrap();
     for transaction in transactions {
         bank.process_transaction(&transaction).unwrap();
     }
-    let slot = bank.slot() + 1;
-    let bank = Bank::new_from_parent(Arc::new(bank), SlotLeader::default(), slot);
+    let frame: SessionV2 =
+        borsh::from_slice(bank.get_account(&fixture.session).unwrap().data()).unwrap();
+    let eligible_slot = frame.base.last_settled_l1_slot + frame.base.settlement_interval_slots;
+    assert!(bank.slot() < eligible_slot - 1);
+    let early = Bank::new_from_parent(Arc::new(bank), SlotLeader::default(), eligible_slot - 1);
+    assert!(manager
+        .settlement_transactions_if_due(&early, early.last_blockhash())
+        .is_none());
+    let bank = Bank::new_from_parent(Arc::new(early), SlotLeader::default(), eligible_slot);
     let (_, _, transactions) = manager
         .settlement_transactions_if_due(&bank, bank.last_blockhash())
         .unwrap();
@@ -1272,7 +1280,7 @@ fn regression_v2_manager_proposes_the_durable_continuity_artifact() {
     let frame: SessionV2 =
         borsh::from_slice(bank.get_account(&fixture.session).unwrap().data()).unwrap();
     assert_eq!(frame.base.settlement_status, SettlementStatus::Idle);
-    let slot = bank.slot() + 20;
+    let slot = bank.slot() + frame.base.settlement_interval_slots;
     let bank = Bank::new_from_parent(Arc::new(bank), SlotLeader::default(), slot);
     let context = fixture.identity.commitment(hash_parts).unwrap();
     let (receipt, _) = northstar_portal::find_deposit_receipt_v2_pda(
