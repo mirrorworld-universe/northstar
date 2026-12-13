@@ -323,7 +323,7 @@ impl Manager {
                 readonly_l1_root: header.readonly_l1_root,
                 da_commitment: header.da_commitment,
                 effect_commitment: header.effect_commitment,
-                challenge_window_slots: DEFAULT_CHECKPOINT_CHALLENGE_WINDOW_SLOTS,
+                challenge_window_slots: self.challenge_window_slots_v2,
             };
             vec![transaction(Instruction {
                 program_id: self.config.portal_program_id,

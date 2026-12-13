@@ -772,6 +772,12 @@ impl NorthStarService {
         // Sonic: Initialize NorthStar manager with always-on ephemeral RPC
         let portal_program_id = cfg.portal_program_id;
         let mut manager = northstar::Manager::new(cfg);
+        if startup.local_ordered_writes
+            && std::env::var("NORTHSTAR_TEST_VALIDATOR_SINGLE_SLOT_CHALLENGE").as_deref()
+                == Ok("1")
+        {
+            manager.use_single_slot_challenge_for_test_validator();
+        }
         // Sonic: Configuration failures must not silently disable requested proof recovery.
         #[cfg(feature = "proof-coordinator")]
         manager

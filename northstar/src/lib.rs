@@ -442,6 +442,8 @@ impl From<DurableSettlementPlan> for SettlementPlan {
 /// Main manager for ephemeral rollup forks
 pub struct Manager {
     config: ManagerConfig,
+    #[cfg(feature = "checkpoint-continuity-v2")]
+    challenge_window_slots_v2: u64,
     slot_duration: Duration,
     er_history_max_retained_slots: usize,
     checkpoint_plans: std::sync::RwLock<HashMap<(Pubkey, u64), SettlementPlan>>,
@@ -460,6 +462,8 @@ impl Manager {
         info!("Initializing NorthStar Manager with config: {config:?}");
         Self {
             config,
+            #[cfg(feature = "checkpoint-continuity-v2")]
+            challenge_window_slots_v2: DEFAULT_CHECKPOINT_CHALLENGE_WINDOW_SLOTS,
             slot_duration: DEFAULT_ER_SLOT_DURATION,
             er_history_max_retained_slots: DEFAULT_MAX_RETAINED_SLOTS,
             checkpoint_plans: std::sync::RwLock::new(HashMap::new()),
@@ -497,6 +501,15 @@ impl Manager {
 
     pub fn set_slot_duration(&mut self, slot_duration: Duration) {
         self.slot_duration = slot_duration;
+    }
+
+    /// Only for local test-validator runs without a challenger.
+    pub fn use_single_slot_challenge_for_test_validator(&mut self) {
+        #[cfg(feature = "checkpoint-continuity-v2")]
+        {
+            self.challenge_window_slots_v2 = 1;
+            warn!("Local test validator using a one-slot v2 challenge window");
+        }
     }
 
     pub fn set_er_history_max_retained_slots(&mut self, max_retained_slots: usize) {

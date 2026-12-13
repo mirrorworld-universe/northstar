@@ -1,5 +1,20 @@
 use super::*;
 
+#[cfg(feature = "checkpoint-continuity-v2")]
+#[test]
+fn test_validator_short_challenge_v2_is_opt_in() {
+    let config = ManagerConfig {
+        portal_program_id: Pubkey::new_unique(),
+        manager_account: Arc::new(Keypair::new()),
+        checkpoint_plan_dir: None,
+    };
+    let mut local = Manager::new(config.clone());
+    assert_eq!(local.challenge_window_slots_v2, 10);
+    local.use_single_slot_challenge_for_test_validator();
+    assert_eq!(local.challenge_window_slots_v2, 1);
+    assert_eq!(Manager::new(config).challenge_window_slots_v2, 10);
+}
+
 #[test]
 fn regression_validator_checkpoint_namespace() {
     const MODE: &str = "NORTHSTAR_CONFIG_NAMESPACE_TEST";
