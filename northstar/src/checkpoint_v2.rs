@@ -20,6 +20,22 @@ use {
 pub const MAX_CHECKPOINT_TRANSITIONS_V2: usize = 16;
 const MAX_DA_BYTES_V2: usize = 64 * 1024 * 1024;
 
+// Independent step validation at admission is sound only if regrouping any 16 valid
+// steps fits the DA bound. A path has two u32 indices, a length and at most 32 hashes.
+const _: () = {
+    const PATH: usize = 3 * 4 + u32::BITS as usize * 32;
+    const PATHS: usize = 3
+        + checkpoint::MAX_READONLY_L1_VALUES_PER_STEP_V1
+        + checkpoint::MAX_SETTLEMENT_EFFECTS_PER_STEP_V1;
+    const PAGE: usize = 4
+        + 32
+        + 2 * 4
+        + crate::continuity_v2::MAX_COMMITTED_STATE_BYTES_V2
+        + checkpoint::MAX_TRANSACTION_EFFECT_BYTES_V1
+        + PATHS * PATH;
+    assert!(4 + MAX_CHECKPOINT_TRANSITIONS_V2 * PAGE <= MAX_DA_BYTES_V2);
+};
+
 #[derive(Debug, Error)]
 pub enum ArtifactErrorV2 {
     #[error("invalid versioned checkpoint state: {0}")]

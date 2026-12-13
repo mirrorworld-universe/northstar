@@ -200,6 +200,29 @@ fn regression_v2_retains_successor_while_only_accepting_sealed_prefix() {
 }
 
 #[test]
+fn incremental_admission_rejects_backwards_slots_and_matches_full_replay() {
+    let root = tempfile::tempdir().unwrap();
+    let mut store = CheckpointLineageStoreV2::open(
+        &root.path().join("state"),
+        identity(),
+        None,
+        StartupModeV2::InitializeNew,
+    )
+    .unwrap();
+    for i in 0..35 {
+        let mut item = transition(&store.working_state().unwrap());
+        item.er_slot = 5 + i / 3;
+        store.append(item).unwrap();
+    }
+    let live = store.working_state().unwrap();
+    assert_eq!(store.capsule.replay().unwrap(), live);
+    let mut older = transition(&live);
+    older.er_slot = 3;
+    assert!(store.append(older).is_err());
+    assert_eq!(store.working_state().unwrap(), live);
+}
+
+#[test]
 fn publishing_a_prepared_prefix_preserves_the_live_tail_and_slot_boundaries() {
     let root = tempfile::tempdir().unwrap();
     let directory = root.path().join("state");
@@ -238,11 +261,7 @@ fn publishing_a_prepared_prefix_preserves_the_live_tail_and_slot_boundaries() {
     assert!(store.publish_seal(valid).unwrap());
     assert_eq!(store.working_state().unwrap(), before);
     assert_eq!(store.unsealed().len(), 19);
-    assert_eq!(store.replay.tail_start, 16);
-    assert_eq!(
-        store.replay.tail_base,
-        store.capsule.replay().unwrap().tail_base
-    );
+    assert_eq!(store.capsule.replay().unwrap(), before);
     drop(store);
     let resumed =
         CheckpointLineageStoreV2::open(&directory, identity(), None, StartupModeV2::Resume)
