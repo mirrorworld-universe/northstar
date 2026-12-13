@@ -542,7 +542,7 @@ fn warn_stuck_settlement_if_due(
     );
 }
 
-fn settlement_bank<'a>(latest_frozen: &'a Bank, finalized: &'a Bank) -> &'a Bank {
+fn settlement_bank<'a>(latest_frozen: &'a Arc<Bank>, finalized: &'a Arc<Bank>) -> &'a Arc<Bank> {
     // The finalized root can overtake drained notifications while the ER reanchors.
     // Reading the old cursor after reconciliation would quarantine a valid successor.
     if finalized.slot() >= latest_frozen.slot() {
@@ -1006,11 +1006,14 @@ impl NorthStarService {
                         }
                     }
 
+                    // Pin one root before rebasing. Otherwise the plan can hash a write
+                    // already applied by the preceding checkpoint, which Portal skips.
+                    let root = bank_forks.read().unwrap().root_bank();
                     if let Some(bank) = latest_reanchor_bank {
                         // Rebase once onto the newest drained L1 bank. The
                         // ER-local overlay wins for touched/delegated accounts;
                         // everything else is read from the new L1 parent.
-                        manager.reanchor_to_l1_parent(bank);
+                        manager.reanchor_to_l1_parent(settlement_bank(&bank, &root).clone());
                     } else if let Some(bank) = latest_refresh_bank {
                         // Program deploys update loader-owned accounts, not Portal
                         // accounts, so they produce no L1Event. Keep the legacy
@@ -1019,7 +1022,6 @@ impl NorthStarService {
                     }
 
                     // Sonic: Authenticated ingress consumes finalized roots, not event-bank hints.
-                    let root = bank_forks.read().unwrap().root_bank();
                     let checkpoint_settled = manager.process_finalized_l1_inputs(&root);
                     #[cfg(not(feature = "vrf-relay"))]
                     let _ = checkpoint_settled;
@@ -1180,9 +1182,13 @@ mod tests {
     #[test]
     fn settlement_never_uses_a_bank_older_than_the_reconciled_root() {
         let older = create_processable_test_bank();
-        let newer = Bank::new_from_parent(older.clone(), SlotLeader::new_unique(), 1);
-        assert_eq!(settlement_bank(&older, &newer).slot(), 1);
-        assert_eq!(settlement_bank(&newer, &older).slot(), 1);
+        let newer = Arc::new(Bank::new_from_parent(
+            older.clone(),
+            SlotLeader::new_unique(),
+            1,
+        ));
+        assert!(Arc::ptr_eq(settlement_bank(&older, &newer), &newer));
+        assert!(Arc::ptr_eq(settlement_bank(&newer, &older), &newer));
     }
 
     #[test]
