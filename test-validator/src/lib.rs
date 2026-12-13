@@ -1351,6 +1351,8 @@ impl TestValidator {
             // Sonic: Ephemeral TPU port
             ephemeral_tpu_port: config.ephemeral_tpu_port,
             er_history_max_retained_slots: config.er_history_max_retained_slots,
+            test_validator_fast_settlement: std::env::var("NORTHSTAR_TEST_VALIDATOR_FAST_SETTLEMENT")
+                .as_deref() == Ok("1"),
             ..ValidatorConfig::default_for_test()
         };
         if let Some(ref tower_storage) = config.tower_storage {

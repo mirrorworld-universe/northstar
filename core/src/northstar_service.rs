@@ -142,6 +142,7 @@ enum PendingSettlementStatus {
 pub(crate) struct NorthStarStartup<'a> {
     pub(crate) relay_config: Option<&'a std::path::Path>,
     pub(crate) settlement_genesis: Option<Hash>,
+    pub(crate) local_ordered_writes: bool,
 }
 
 #[derive(Debug)]
@@ -230,6 +231,36 @@ impl PendingSettlementSubmission {
 
     fn pop_next_transaction(&mut self) -> Option<Transaction> {
         self.remaining_transactions.pop()
+    }
+
+    fn has_next_chunk(&self) -> bool {
+        matches!(self.phase, "begin" | "write_chunk")
+            && self.remaining_transactions.last().is_some_and(|tx| {
+                tx.message.instructions.len() == 1 && settlement_phase(tx) == "write_chunk"
+            })
+    }
+
+    fn dispatch_local_chunk(
+        &mut self,
+        manager: &northstar::Manager,
+        bank: &Bank,
+        sender: &BankingPacketSender,
+    ) {
+        // Each write extends the Portal checksum. Only follow a successful predecessor
+        // in this same working bank. Finish and checkpoint reconciliation still wait for
+        // the normal frozen and finalized bank notifications.
+        if !self.has_next_chunk()
+            || bank.freeze_started()
+            || bank.is_complete()
+            || self.signatures.len() != 1
+            || bank.get_signature_status_slot(&self.signatures[0]) != Some((bank.slot(), Ok(())))
+        {
+            return;
+        }
+        let mut next = self.pop_next_transaction().unwrap();
+        manager.resign_settlement_transaction(&mut next, self.recent_blockhash);
+        self.track_transaction(&next, bank);
+        self.dispatch(bank, sender, None, "local_ordered_write");
     }
 
     fn track_transaction(&mut self, transaction: &Transaction, bank: &Bank) {
@@ -779,6 +810,7 @@ impl NorthStarService {
         }
 
         let settlement_sender = config.settlement_sender;
+        let local_ordered_writes = startup.local_ordered_writes;
         let settlement_forward_sender = config.settlement_forward_sender;
         let (settlement_rpc_sender, settlement_rpc_thread) = startup
             .settlement_genesis
@@ -819,12 +851,25 @@ impl NorthStarService {
                             }
                         }
                     }
-                    let frozen_banks =
-                        match recv_frozen_bank_batch(&receiver, Duration::from_millis(500)) {
-                            Ok(banks) => banks,
-                            Err(RecvTimeoutError::Disconnected) => break,
-                            Err(RecvTimeoutError::Timeout) => continue,
-                        };
+                    let poll_writes = local_ordered_writes
+                        && pending_settlement
+                            .as_ref()
+                            .is_some_and(PendingSettlementSubmission::has_next_chunk);
+                    let timeout = Duration::from_millis(if poll_writes { 2 } else { 500 });
+                    let frozen_banks = match recv_frozen_bank_batch(&receiver, timeout) {
+                        Ok(banks) => banks,
+                        Err(RecvTimeoutError::Disconnected) => break,
+                        Err(RecvTimeoutError::Timeout) if poll_writes => {
+                            if let (Some(pending), Some(sender)) =
+                                (pending_settlement.as_mut(), settlement_sender.as_ref())
+                            {
+                                let working = bank_forks.read().unwrap().working_bank();
+                                pending.dispatch_local_chunk(&manager, &working, sender);
+                            }
+                            continue;
+                        }
+                        Err(RecvTimeoutError::Timeout) => continue,
+                    };
                     if frozen_banks.is_empty() {
                         continue;
                     }
@@ -1361,6 +1406,74 @@ mod tests {
             &bank,
         ));
         assert!(pending_settlement.is_none());
+    }
+
+    #[test]
+    fn local_writes_follow_only_successful_predecessors_in_the_same_bank() {
+        use northstar_portal::{MAX_SETTLEMENT_CHUNK, WriteSettlementChunk};
+        let bank = create_processable_test_bank();
+        let payer = Arc::new(Keypair::new());
+        let portal = Pubkey::new_unique();
+        let manager = northstar::Manager::new(northstar::ManagerConfig {
+            portal_program_id: portal,
+            manager_account: Arc::clone(&payer),
+            checkpoint_plan_dir: None,
+        });
+        let chunk = |offset| {
+            let data = borsh::to_vec(&PortalInstruction::WriteSettlementChunk(
+                WriteSettlementChunk {
+                    er_slot: 7,
+                    checksum: [3; 32],
+                    chunk_len: 1,
+                    account_data_offset: offset,
+                    chunk: [1; MAX_SETTLEMENT_CHUNK],
+                },
+            ))
+            .unwrap();
+            Transaction::new_signed_with_payer(
+                &[Instruction {
+                    program_id: portal,
+                    accounts: vec![],
+                    data,
+                }],
+                Some(&payer.pubkey()),
+                &[payer.as_ref()],
+                bank.last_blockhash(),
+            )
+        };
+        let first = chunk(0);
+        let next = chunk(1);
+        let (mut pending, _) = PendingSettlementSubmission::new(
+            7,
+            [3; 32],
+            bank.last_blockhash(),
+            bank.slot(),
+            1,
+            vec![first.clone(), next.clone(), chunk(2)],
+        )
+        .unwrap();
+        let (sender, receiver) = crate::banking_channels::channel_for_test();
+        pending.dispatch_local_chunk(&manager, &bank, &sender);
+        assert!(receiver.try_recv().is_err());
+        bank.status_cache.write().unwrap().insert(
+            &bank.last_blockhash(),
+            first.signatures[0],
+            bank.slot(),
+            Ok(()),
+        );
+        pending.dispatch_local_chunk(&manager, &bank, &sender);
+        assert_eq!(packet_count(&receiver.try_recv().unwrap()), 1);
+        assert_eq!(pending.signatures, next.signatures);
+        let child = Bank::new_from_parent(bank.clone(), SlotLeader::new_unique(), bank.slot() + 1);
+        child.status_cache.write().unwrap().insert(
+            &bank.last_blockhash(),
+            next.signatures[0],
+            bank.slot(),
+            Ok(()),
+        );
+        pending.dispatch_local_chunk(&manager, &child, &sender);
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(pending.remaining_transactions.len(), 1);
     }
 
     #[test]

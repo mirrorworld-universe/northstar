@@ -424,6 +424,8 @@ pub struct ValidatorConfig {
     pub ephemeral_tpu_port: u16,
     // Sonic: Maximum number of non-empty ER slots retained in in-memory transaction history
     pub er_history_max_retained_slots: usize,
+    /// Only the isolated, single-leader test validator can dispatch writes within a slot.
+    pub test_validator_fast_settlement: bool,
     // Sonic: Plugins loaded against ER history rather than the L1 pipeline.
     pub er_geyser_plugin_config_files: Vec<PathBuf>,
     // Sonic: Remote-only VRF discovery and fulfillment configuration.
@@ -520,6 +522,7 @@ impl ValidatorConfig {
             ephemeral_tpu_port: 8912,
             // Sonic: Default ER history retention
             er_history_max_retained_slots: solana_rpc::er_history::DEFAULT_MAX_RETAINED_SLOTS,
+            test_validator_fast_settlement: false,
             er_geyser_plugin_config_files: Vec::new(),
             vrf_relay_config: None,
         }
@@ -1485,6 +1488,7 @@ impl Validator {
                     crate::northstar_service::NorthStarStartup {
                         relay_config: config.vrf_relay_config.as_deref(),
                         settlement_genesis: config.expected_genesis_hash,
+                        local_ordered_writes: config.test_validator_fast_settlement,
                     },
                 )
             });
