@@ -715,6 +715,12 @@ impl EphemeralTransactionClient {
         );
         let bytes = borsh::to_vec(&artifact)?;
         let plan = prepare_plan(&checkpoint, slot, &state)?;
+        let prepared = crate::lineage_store_v2::CheckpointLineageStoreV2::prepare_seal(
+            checkpoint.to_bytes(),
+            slot,
+            bytes,
+            plan.as_ref(),
+        )?;
         let _guard = self.bank_operation_lock.lock().unwrap();
         if !self
             .lineage_store_v2()
@@ -722,21 +728,7 @@ impl EphemeralTransactionClient {
         {
             return Ok(false);
         }
-        let mut store = lineage.lock().unwrap();
-        // A trade in the same slot can move the prefix boundary. Retry on the next
-        // bank instead of splitting the slot or publishing a stale settlement plan.
-        if store.sealed().is_some()
-            || store.accepted_state() != &base
-            || store.next_checkpoint_transitions() != batch
-            || store
-                .unsealed()
-                .get(batch.len())
-                .is_some_and(|next| next.er_slot <= slot)
-        {
-            return Ok(false);
-        }
-        store.seal_with_plan(checkpoint.to_bytes(), slot, bytes, plan.as_ref())?;
-        Ok(true)
+        lineage.lock().unwrap().publish_seal(prepared)
     }
 
     pub(crate) fn seal_checkpoint_if_nonempty(&self) -> bool {

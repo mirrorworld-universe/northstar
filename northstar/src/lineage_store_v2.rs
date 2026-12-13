@@ -70,6 +70,8 @@ struct QueueReplay {
     tail_base: CommittedStateV2,
 }
 
+pub(crate) struct PreparedSealV2(SealedCheckpointV2);
+
 impl LineageCapsuleV2 {
     fn replay(&self) -> io::Result<QueueReplay> {
         if self.version != FORMAT_VERSION {
@@ -565,59 +567,101 @@ impl CheckpointLineageStoreV2 {
         er_slot: u64,
         artifact: Vec<u8>,
     ) -> io::Result<()> {
-        self.seal_with_plan(checkpoint, er_slot, artifact, None)
-    }
-
-    pub(crate) fn seal_with_plan(
-        &mut self,
-        checkpoint: [u8; 32],
-        er_slot: u64,
-        artifact: Vec<u8>,
-        plan: Option<&crate::settlement::SettlementPlan>,
-    ) -> io::Result<()> {
-        if self.capsule.sealed.is_some()
-            || self.capsule.unsealed.is_empty()
-            || artifact.is_empty()
-            || checkpoint == [0; 32]
-            || er_slot == 0
-            || self
-                .capsule
-                .accepted_head
-                .as_ref()
-                .is_some_and(|head| er_slot <= head.er_slot)
-        {
-            return Err(invalid("checkpoint cannot be sealed"));
-        }
-        let decoded: crate::checkpoint_v2::CheckpointArtifactV2 = borsh::from_slice(&artifact)?;
-        decoded.validate().map_err(invalid)?;
-        if decoded.checkpoint.er_slot != er_slot
-            || decoded.checkpoint.session.to_bytes()
-                != self.capsule.accepted_state.identity().session
-        {
-            return Err(invalid("sealed artifact identity differs"));
-        }
-        let mut next = self.capsule.clone();
-        let len = self.next_checkpoint_transitions().len();
-        if len == 0 || decoded.pages.len() != len {
+        let prepared = Self::prepare_seal(checkpoint, er_slot, artifact, None)?;
+        if !self.publish_seal(prepared)? {
             return Err(invalid(
                 "checkpoint does not consume exactly the next queue prefix",
             ));
         }
-        let transitions = next.unsealed.drain(..len).collect();
-        next.sealed = Some(SealedCheckpointV2 {
+        Ok(())
+    }
+
+    pub(crate) fn prepare_seal(
+        checkpoint: [u8; 32],
+        er_slot: u64,
+        artifact: Vec<u8>,
+        plan: Option<&crate::settlement::SettlementPlan>,
+    ) -> io::Result<PreparedSealV2> {
+        if artifact.is_empty() || checkpoint == [0; 32] || er_slot == 0 {
+            return Err(invalid("checkpoint cannot be sealed"));
+        }
+        let decoded: crate::checkpoint_v2::CheckpointArtifactV2 = borsh::from_slice(&artifact)?;
+        decoded.validate().map_err(invalid)?;
+        let base = decoded
+            .pages
+            .first()
+            .ok_or_else(|| invalid("empty artifact"))?
+            .pre_state
+            .clone();
+        if decoded.checkpoint.er_slot != er_slot
+            || decoded.checkpoint.session.to_bytes() != base.identity().session
+        {
+            return Err(invalid("sealed artifact identity differs"));
+        }
+        Ok(PreparedSealV2(SealedCheckpointV2 {
             checkpoint,
             er_slot,
             checkpoint_hash: decoded.binding_hash().map_err(invalid)?,
             artifact_hash: hash_parts(&[&artifact]),
             artifact,
-            base: next.accepted_state.clone(),
-            transitions,
+            base,
+            transitions: decoded
+                .pages
+                .into_iter()
+                .map(|page| page.transition)
+                .collect(),
             settlement_plan: plan
                 .map(|plan| Self::encode_plan(plan, er_slot))
                 .transpose()?,
             accepted: false,
-        });
-        self.commit(next)
+        }))
+    }
+
+    pub(crate) fn publish_seal(
+        &mut self,
+        PreparedSealV2(sealed): PreparedSealV2,
+    ) -> io::Result<bool> {
+        let len = sealed.transitions.len();
+        // Concurrent arrivals can move a slot boundary. Rebuild a stale candidate
+        // rather than splitting a slot or installing a plan for the wrong prefix.
+        if self.sealed().is_some()
+            || self.accepted_state() != &sealed.base
+            || self
+                .accepted_head()
+                .is_some_and(|head| sealed.er_slot <= head.er_slot)
+            || self.next_checkpoint_transitions() != sealed.transitions
+            || self
+                .unsealed()
+                .get(len)
+                .is_some_and(|next| next.er_slot <= sealed.er_slot)
+        {
+            return Ok(false);
+        }
+        let mut next = self.capsule.clone();
+        next.unsealed.drain(..len);
+        next.sealed = Some(sealed);
+        // Moving an already validated group does not change the live state or the
+        // remaining group boundaries. Only the tail's index in the queue shifts.
+        let (tail_start, tail_base) = if next.unsealed.is_empty() {
+            (0, self.replay.state.clone())
+        } else {
+            (
+                self.replay
+                    .tail_start
+                    .checked_sub(len)
+                    .ok_or_else(|| invalid("invalid queue boundary"))?,
+                self.replay.tail_base.clone(),
+            )
+        };
+        self.persist(
+            next,
+            QueueReplay {
+                state: self.replay.state.clone(),
+                tail_start,
+                tail_base,
+            },
+        )?;
+        Ok(true)
     }
 
     fn encode_plan(plan: &crate::settlement::SettlementPlan, er_slot: u64) -> io::Result<Vec<u8>> {

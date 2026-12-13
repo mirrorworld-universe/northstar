@@ -200,6 +200,57 @@ fn regression_v2_retains_successor_while_only_accepting_sealed_prefix() {
 }
 
 #[test]
+fn publishing_a_prepared_prefix_preserves_the_live_tail_and_slot_boundaries() {
+    let root = tempfile::tempdir().unwrap();
+    let directory = root.path().join("state");
+    let mut store =
+        CheckpointLineageStoreV2::open(&directory, identity(), None, StartupModeV2::InitializeNew)
+            .unwrap();
+    for _ in 0..MAX_CHECKPOINT_TRANSITIONS_V2 {
+        store
+            .append(transition(&store.working_state().unwrap()))
+            .unwrap();
+    }
+    let prepare = |store: &CheckpointLineageStoreV2, slot| {
+        let artifact = build_checkpoint_artifact_v2(
+            store.accepted_state(),
+            slot,
+            store.next_checkpoint_transitions(),
+        )
+        .unwrap();
+        CheckpointLineageStoreV2::prepare_seal(
+            [77; 32],
+            slot,
+            borsh::to_vec(&artifact).unwrap(),
+            None,
+        )
+        .unwrap()
+    };
+    let valid = prepare(&store, 16);
+    let overlap = prepare(&store, 17);
+    for _ in 0..19 {
+        store
+            .append(transition(&store.working_state().unwrap()))
+            .unwrap();
+    }
+    let before = store.working_state().unwrap();
+    assert!(!store.publish_seal(overlap).unwrap());
+    assert!(store.publish_seal(valid).unwrap());
+    assert_eq!(store.working_state().unwrap(), before);
+    assert_eq!(store.unsealed().len(), 19);
+    assert_eq!(store.replay.tail_start, 16);
+    assert_eq!(
+        store.replay.tail_base,
+        store.capsule.replay().unwrap().tail_base
+    );
+    drop(store);
+    let resumed =
+        CheckpointLineageStoreV2::open(&directory, identity(), None, StartupModeV2::Resume)
+            .unwrap();
+    assert_eq!(resumed.working_state().unwrap(), before);
+}
+
+#[test]
 fn multiple_successor_batches_survive_restart_and_settle_in_order() {
     let root = tempfile::tempdir().unwrap();
     let directory = root.path().join("state");
