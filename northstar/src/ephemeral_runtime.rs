@@ -1567,6 +1567,28 @@ impl EphemeralRuntime {
         self._tx_client.seal_checkpoint_if_nonempty()
     }
 
+    #[cfg(feature = "checkpoint-continuity-v2")]
+    pub(crate) fn seal_for_settlement_v2(
+        &self,
+        session: Pubkey,
+        prepare: impl FnOnce(
+            &Pubkey,
+            SealedSettlementInputs,
+        ) -> std::io::Result<crate::settlement::SettlementPlan>,
+    ) -> std::io::Result<bool> {
+        let lineage = self
+            .lineage_store_v2()
+            .ok_or_else(|| std::io::Error::other("lineage store missing"))?;
+        self._tx_client
+            .seal_checkpoint_v2(&lineage, |checkpoint, slot, state| {
+                prepare(
+                    checkpoint,
+                    self.prefix_settlement_inputs(session, slot, state),
+                )
+                .map(Some)
+            })
+    }
+
     pub fn consume_checkpoint_artifact_v1(&self, er_slot: Slot) -> bool {
         self._tx_client.consume_checkpoint_artifact_v1(er_slot)
     }
@@ -2124,6 +2146,18 @@ impl EphemeralRuntime {
                 .ok_or_else(|| std::io::Error::other("sealed state missing"))?;
             (sealed.er_slot, state)
         };
+        Ok(Some(
+            self.prefix_settlement_inputs(session, er_slot, &state),
+        ))
+    }
+
+    #[cfg(feature = "checkpoint-continuity-v2")]
+    fn prefix_settlement_inputs(
+        &self,
+        session: Pubkey,
+        er_slot: Slot,
+        state: &crate::continuity_v2::CommittedStateV2,
+    ) -> SealedSettlementInputs {
         let mut delegated = HashSet::new();
         let accounts: Vec<_> = state
             .accounts()
@@ -2149,12 +2183,12 @@ impl EphemeralRuntime {
             )
         };
         let diff = self.diff_accounts(accounts, &delegated);
-        Ok(Some(SealedSettlementInputs {
+        SealedSettlementInputs {
             er_slot,
             diff,
             delegated,
             receipts,
-        }))
+        }
     }
 
     fn diff_accounts(

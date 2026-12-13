@@ -679,39 +679,69 @@ impl EphemeralTransactionClient {
         capture.completed.is_some() || capture.steps.len() == CANONICAL_CHECKPOINT_STEPS_V1
     }
 
-    pub(crate) fn seal_checkpoint_if_nonempty(&self) -> bool {
-        let _bank_operation_guard = self.bank_operation_lock.lock().unwrap();
-        if let Some(store) = self.lineage_store_v2() {
-            let result = (|| -> std::io::Result<bool> {
-                let mut store = store.lock().unwrap();
-                if store.sealed().is_some() {
-                    return Ok(true);
-                }
-                let batch = store.next_checkpoint_transitions();
-                let Some(last) = batch.last() else {
-                    return Ok(false);
-                };
-                let slot = if batch.len() == store.unsealed().len() {
-                    self.bank().slot()
-                } else {
-                    last.er_slot
-                };
-                let artifact = crate::checkpoint_v2::build_checkpoint_artifact_v2(
-                    store.accepted_state(),
-                    slot,
-                    batch,
-                )
+    pub(crate) fn seal_checkpoint_v2(
+        &self,
+        lineage: &SharedLineageStoreV2,
+        prepare_plan: impl FnOnce(
+            &Pubkey,
+            Slot,
+            &crate::continuity_v2::CommittedStateV2,
+        ) -> std::io::Result<Option<crate::settlement::SettlementPlan>>,
+    ) -> std::io::Result<bool> {
+        let (base, batch, slot) = {
+            let _guard = self.bank_operation_lock.lock().unwrap();
+            let store = lineage.lock().unwrap();
+            if store.sealed().is_some() {
+                return Ok(true);
+            }
+            let batch = store.next_checkpoint_transitions();
+            let Some(last) = batch.last() else {
+                return Ok(false);
+            };
+            let slot = if batch.len() == store.unsealed().len() {
+                self.bank().slot()
+            } else {
+                last.er_slot
+            };
+            (store.accepted_state().clone(), batch.to_vec(), slot)
+        };
+        let (artifact, state) =
+            crate::checkpoint_v2::build_checkpoint_artifact_with_state_v2(&base, slot, &batch)
                 .map_err(std::io::Error::other)?;
-                let (checkpoint, _) = northstar_portal::find_checkpoint_pda(
-                    &self.portal_program_id,
-                    &artifact.checkpoint.session,
-                    artifact.checkpoint.er_slot,
-                );
-                let bytes = borsh::to_vec(&artifact)?;
-                store.seal(checkpoint.to_bytes(), artifact.checkpoint.er_slot, bytes)?;
-                Ok(true)
-            })();
-            return match result {
+        let (checkpoint, _) = northstar_portal::find_checkpoint_pda(
+            &self.portal_program_id,
+            &artifact.checkpoint.session,
+            slot,
+        );
+        let bytes = borsh::to_vec(&artifact)?;
+        let plan = prepare_plan(&checkpoint, slot, &state)?;
+        let _guard = self.bank_operation_lock.lock().unwrap();
+        if !self
+            .lineage_store_v2()
+            .is_some_and(|current| Arc::ptr_eq(&current, lineage))
+        {
+            return Ok(false);
+        }
+        let mut store = lineage.lock().unwrap();
+        // A trade in the same slot can move the prefix boundary. Retry on the next
+        // bank instead of splitting the slot or publishing a stale settlement plan.
+        if store.sealed().is_some()
+            || store.accepted_state() != &base
+            || store.next_checkpoint_transitions() != batch
+            || store
+                .unsealed()
+                .get(batch.len())
+                .is_some_and(|next| next.er_slot <= slot)
+        {
+            return Ok(false);
+        }
+        store.seal_with_plan(checkpoint.to_bytes(), slot, bytes, plan.as_ref())?;
+        Ok(true)
+    }
+
+    pub(crate) fn seal_checkpoint_if_nonempty(&self) -> bool {
+        if let Some(store) = self.lineage_store_v2() {
+            return match self.seal_checkpoint_v2(&store, |_, _, _| Ok(None)) {
                 Ok(sealed) => sealed,
                 Err(error) => {
                     self.active.store(false, Ordering::Relaxed);
@@ -722,6 +752,7 @@ impl EphemeralTransactionClient {
                 }
             };
         }
+        let _bank_operation_guard = self.bank_operation_lock.lock().unwrap();
         let mut capture = self.checkpoint_capture.write().unwrap();
         if capture.completed.is_some() {
             return true;

@@ -237,6 +237,67 @@ fn regression_v2_closed_system_account_recreates_after_restart_with_checkpoint_c
 }
 
 #[test]
+fn regression_v2_accepts_trades_while_building_a_checkpoint() {
+    let fixture = Fixture::new();
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("lineage");
+    let mut runtime = fixture.runtime(&path, StartupModeV2::InitializeNew);
+    runtime.process_l1_ingress_v2(&fixture.parent).unwrap();
+    let lineage = runtime.lineage_store_v2().unwrap();
+    let recipient = Pubkey::new_unique();
+    let sealed = runtime
+        ._tx_client
+        .seal_checkpoint_v2(&lineage, |_, _, _| {
+            assert!(runtime.bank_operation_lock.try_lock().is_ok());
+            assert!(lineage.try_lock().is_ok());
+            fixture.transfer(&runtime, recipient, 1_000_000);
+            Ok(None)
+        })
+        .unwrap();
+    assert!(!sealed, "growing partial prefix must be rebuilt");
+    assert!(lineage.lock().unwrap().sealed().is_none());
+    assert_eq!(runtime.bank().get_balance(&recipient), 1_000_000);
+    for _ in 2..crate::checkpoint_v2::MAX_CHECKPOINT_TRANSITIONS_V2 {
+        fixture.transfer(&runtime, Pubkey::new_unique(), 1_000_000);
+    }
+    let successor = Pubkey::new_unique();
+    let sealed = runtime
+        ._tx_client
+        .seal_checkpoint_v2(&lineage, |_, slot, state| {
+            let start = std::time::Instant::now();
+            while runtime.bank().slot() <= slot {
+                assert!(start.elapsed() < std::time::Duration::from_secs(5));
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            fixture.transfer(&runtime, successor, 1_000_000);
+            assert_eq!(runtime.bank().get_balance(&successor), 1_000_000);
+            assert!(!state.accounts().contains_key(&successor.to_bytes()));
+            Ok(None)
+        })
+        .unwrap();
+    assert!(sealed);
+    let artifact = runtime.checkpoint_artifact_v2().unwrap();
+    artifact.validate().unwrap();
+    let store = lineage.lock().unwrap();
+    assert_eq!(store.unsealed().len(), 1);
+    assert!(store.unsealed()[0].er_slot > artifact.checkpoint.er_slot);
+    let working = store.working_state().unwrap();
+    drop(store);
+    runtime.shutdown();
+    drop(runtime);
+    drop(lineage);
+    let resumed = crate::lineage_store_v2::CheckpointLineageStoreV2::open(
+        &path,
+        fixture.identity,
+        None,
+        StartupModeV2::Resume,
+    )
+    .unwrap();
+    assert_eq!(resumed.working_state().unwrap(), working);
+    assert_eq!(resumed.unsealed().len(), 1);
+}
+
+#[test]
 fn regression_v2_capacity_backpressure_preserves_signed_retry_across_settlement() {
     use solana_rpc::rpc::{ErTxError, ErTxExecutor};
     let fixture = Fixture::new();
@@ -271,9 +332,17 @@ fn regression_v2_capacity_backpressure_preserves_signed_retry_across_settlement(
                 .unsealed()
                 .len();
             assert_eq!(initial, 1);
-            for _ in initial..crate::checkpoint_v2::MAX_CHECKPOINT_TRANSITIONS_V2 {
-                fixture.transfer(runtime, Pubkey::new_unique(), 1_000_000);
+            for i in initial..crate::lineage_store_v2::MAX_QUEUED_TRANSITIONS_V2 {
+                if i % crate::checkpoint_v2::MAX_CHECKPOINT_TRANSITIONS_V2 == 0 {
+                    manager.reanchor_to_l1_parent(root.clone());
+                }
+                fixture.transfer(
+                    manager.runtime.as_ref().unwrap(),
+                    Pubkey::new_unique(),
+                    1_000_000,
+                );
             }
+            let runtime = manager.runtime.as_ref().unwrap();
             assert_eq!(
                 runtime
                     ._tx_client

@@ -104,7 +104,15 @@ impl Manager {
                 return Ok(None);
             }
         }
-        if !runtime.seal_checkpoint_if_nonempty() {
+        if !runtime.seal_for_settlement_v2(session, |checkpoint, inputs| {
+            if bank.get_account(checkpoint).is_some() {
+                return Err(io::Error::other(
+                    "on-chain checkpoint has no durable settlement plan",
+                ));
+            }
+            self.plan_for_prefix(Some(inputs))
+                .ok_or_else(|| io::Error::other("continuity settlement plan missing"))
+        })? {
             return Ok(None);
         }
         let artifact = runtime

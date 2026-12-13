@@ -481,12 +481,8 @@ impl CheckpointLineageStoreV2 {
         {
             return 0;
         }
-        let limit = if self.sealed().is_some() {
-            MAX_QUEUED_TRANSITIONS_V2
-        } else {
-            MAX_CHECKPOINT_TRANSITIONS_V2
-        };
-        let remaining = limit.saturating_sub(self.unsealed().len());
+        // A checkpoint is a bounded prefix, including while its proof is being built.
+        let remaining = MAX_QUEUED_TRANSITIONS_V2.saturating_sub(self.unsealed().len());
         if self
             .unsealed()
             .last()
@@ -569,6 +565,16 @@ impl CheckpointLineageStoreV2 {
         er_slot: u64,
         artifact: Vec<u8>,
     ) -> io::Result<()> {
+        self.seal_with_plan(checkpoint, er_slot, artifact, None)
+    }
+
+    pub(crate) fn seal_with_plan(
+        &mut self,
+        checkpoint: [u8; 32],
+        er_slot: u64,
+        artifact: Vec<u8>,
+        plan: Option<&crate::settlement::SettlementPlan>,
+    ) -> io::Result<()> {
         if self.capsule.sealed.is_some()
             || self.capsule.unsealed.is_empty()
             || artifact.is_empty()
@@ -606,10 +612,23 @@ impl CheckpointLineageStoreV2 {
             artifact,
             base: next.accepted_state.clone(),
             transitions,
-            settlement_plan: None,
+            settlement_plan: plan
+                .map(|plan| Self::encode_plan(plan, er_slot))
+                .transpose()?,
             accepted: false,
         });
         self.commit(next)
+    }
+
+    fn encode_plan(plan: &crate::settlement::SettlementPlan, er_slot: u64) -> io::Result<Vec<u8>> {
+        if plan.has_unsupported_changes() || plan.er_slot != er_slot {
+            return Err(invalid(
+                "settlement plan differs from the sealed checkpoint",
+            ));
+        }
+        let bytes = borsh::to_vec(&crate::DurableSettlementPlan::from(plan))?;
+        decode_settlement_plan(&bytes, er_slot)?;
+        Ok(bytes)
     }
 
     pub fn bind_settlement_plan(
@@ -621,13 +640,7 @@ impl CheckpointLineageStoreV2 {
             .sealed
             .as_ref()
             .ok_or_else(|| invalid("settlement plan has no sealed checkpoint"))?;
-        if plan.has_unsupported_changes() || plan.er_slot != sealed.er_slot {
-            return Err(invalid(
-                "settlement plan differs from the sealed checkpoint",
-            ));
-        }
-        let bytes = borsh::to_vec(&crate::DurableSettlementPlan::from(plan))?;
-        decode_settlement_plan(&bytes, sealed.er_slot)?;
+        let bytes = Self::encode_plan(plan, sealed.er_slot)?;
         if let Some(existing) = &sealed.settlement_plan {
             if existing != &bytes {
                 return Err(invalid("established settlement plan changed"));

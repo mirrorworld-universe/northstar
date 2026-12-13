@@ -639,6 +639,18 @@ impl Manager {
     /// Returns `None` when there are no data changes to settle, so devnet
     /// testing does not burn SOL on empty Begin/Finish transactions.
     pub fn settlement_plan(&self) -> Option<SettlementPlan> {
+        self.plan_for_prefix(
+            #[cfg(feature = "checkpoint-continuity-v2")]
+            None,
+        )
+    }
+
+    fn plan_for_prefix(
+        &self,
+        #[cfg(feature = "checkpoint-continuity-v2")] prepared: Option<
+            ephemeral_runtime::SealedSettlementInputs,
+        >,
+    ) -> Option<SettlementPlan> {
         let runtime = self.runtime.as_ref()?;
         #[cfg(feature = "checkpoint-continuity-v2")]
         if let Some(store) = runtime.lineage_store_v2() {
@@ -655,16 +667,12 @@ impl Manager {
         }
         let session_pda = (*runtime.session_pda().read().unwrap())?;
         let checkpoint = runtime.checkpoint_artifact_v1();
-        let continuity = runtime.checkpoint_artifact_v2();
         #[cfg(feature = "checkpoint-continuity-v2")]
-        let sealed = if continuity.is_some() {
+        let sealed = if prepared.is_some() {
+            prepared
+        } else if runtime.checkpoint_artifact_v2().is_some() {
             match runtime.sealed_settlement_inputs(session_pda) {
-                Ok(Some(inputs)) => Some((
-                    inputs.er_slot,
-                    inputs.diff,
-                    inputs.delegated,
-                    inputs.receipts,
-                )),
+                Ok(Some(inputs)) => Some(inputs),
                 result => {
                     runtime.quarantine_checkpoint("checkpoint_lineage_recovery_failed");
                     warn!("Sealed settlement inputs unavailable: {:?}", result.err());
@@ -674,6 +682,10 @@ impl Manager {
         } else {
             None
         };
+        #[cfg(feature = "checkpoint-continuity-v2")]
+        let continuity = sealed.is_some();
+        #[cfg(not(feature = "checkpoint-continuity-v2"))]
+        let continuity = runtime.checkpoint_artifact_v2().is_some();
         let live_settlement_inputs = || {
             (
                 checkpoint.as_ref().map_or_else(
@@ -686,8 +698,16 @@ impl Manager {
             )
         };
         #[cfg(feature = "checkpoint-continuity-v2")]
-        let (er_slot, diff, delegated, receipt_balances) =
-            sealed.unwrap_or_else(live_settlement_inputs);
+        let (er_slot, diff, delegated, receipt_balances) = sealed
+            .map(|inputs| {
+                (
+                    inputs.er_slot,
+                    inputs.diff,
+                    inputs.delegated,
+                    inputs.receipts,
+                )
+            })
+            .unwrap_or_else(live_settlement_inputs);
         #[cfg(not(feature = "checkpoint-continuity-v2"))]
         let (er_slot, diff, delegated, receipt_balances) = live_settlement_inputs();
         #[cfg(not(feature = "checkpoint-continuity-v2"))]
@@ -705,14 +725,14 @@ impl Manager {
         } else {
             runtime.settlement_token_withdrawals(er_slot)
         };
-        let build_plan = if continuity.is_some() {
+        let build_plan = if continuity {
             settlement::build_continuity_settlement_plan
         } else {
             build_settlement_plan
         };
         let mut plan = build_plan(&diff, &delegated, er_slot, receipt_balances).or_else(|| {
-            (!token_withdrawals.is_empty() || checkpoint.is_some() || continuity.is_some()).then(
-                || SettlementPlan {
+            (!token_withdrawals.is_empty() || checkpoint.is_some() || continuity).then(|| {
+                SettlementPlan {
                     er_slot,
                     checksum: [0; 32],
                     chunks: vec![],
@@ -721,8 +741,8 @@ impl Manager {
                     receipt_balances: vec![],
                     token_withdrawals: vec![],
                     unsupported_changes: vec![],
-                },
-            )
+                }
+            })
         })?;
         plan.token_withdrawals = token_withdrawals;
         plan.checksum = plan.recomputed_checksum();
