@@ -511,6 +511,16 @@ fn warn_stuck_settlement_if_due(
     );
 }
 
+fn settlement_bank<'a>(latest_frozen: &'a Bank, finalized: &'a Bank) -> &'a Bank {
+    // The finalized root can overtake drained notifications while the ER reanchors.
+    // Reading the old cursor after reconciliation would quarantine a valid successor.
+    if finalized.slot() >= latest_frozen.slot() {
+        finalized
+    } else {
+        latest_frozen
+    }
+}
+
 fn submit_settlement_if_due(
     manager: &northstar::Manager,
     bank: &Bank,
@@ -974,8 +984,9 @@ impl NorthStarService {
                         relay.notify();
                     }
 
+                    let settlement_view = settlement_bank(&latest_bank, &root);
                     warn_stuck_settlement_if_due(
-                        &latest_bank,
+                        settlement_view,
                         &portal_program_id,
                         manager.session_pda().and_then(|pda| *pda.read().unwrap()),
                         &mut last_warned_stuck_settlement,
@@ -984,7 +995,7 @@ impl NorthStarService {
                     if let Some(sender) = settlement_sender.as_ref() {
                         submit_settlement_if_due(
                             &manager,
-                            &latest_bank,
+                            settlement_view,
                             sender,
                             settlement_forward_sender.as_ref(),
                             &mut pending_settlement,
@@ -1119,6 +1130,14 @@ mod tests {
         )
         .unwrap()
         .0
+    }
+
+    #[test]
+    fn settlement_never_uses_a_bank_older_than_the_reconciled_root() {
+        let older = create_processable_test_bank();
+        let newer = Bank::new_from_parent(older.clone(), SlotLeader::new_unique(), 1);
+        assert_eq!(settlement_bank(&older, &newer).slot(), 1);
+        assert_eq!(settlement_bank(&newer, &older).slot(), 1);
     }
 
     #[test]
