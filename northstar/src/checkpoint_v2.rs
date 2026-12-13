@@ -106,7 +106,8 @@ pub(crate) fn build_checkpoint_artifact_with_state_v2(
     }
     let mut state = base.clone();
     let pre = state.opening()?;
-    let mut roots = vec![state.root()?];
+    let mut post = pre;
+    let mut roots = vec![pre.commitment(hash_parts).map_err(StateErrorV2::from)?];
     let mut prestates = Vec::with_capacity(transitions.len());
     let mut effect_leaves = Vec::with_capacity(transitions.len());
     let mut readonly_leaves = Vec::new();
@@ -124,8 +125,10 @@ pub(crate) fn build_checkpoint_artifact_with_state_v2(
             return Err(ArtifactErrorV2::InvalidBatch);
         }
         prestates.push(state.clone());
-        transition.apply(&mut state)?;
-        roots.push(state.root()?);
+        transition.apply_from_opening(&mut state, post)?;
+        // apply_from_opening checked the recomputed post-state against this value.
+        post = transition.after;
+        roots.push(post.commitment(hash_parts).map_err(StateErrorV2::from)?);
         let transaction = match &transition.payload {
             TransitionPayloadV2::Ingress { record, .. } => encode(record)?,
             TransitionPayloadV2::Execution { transaction, .. }
@@ -165,7 +168,6 @@ pub(crate) fn build_checkpoint_artifact_with_state_v2(
         }
         settlement_ranges.push(start..settlement_leaves.len());
     }
-    let post = state.opening()?;
     let trace = MerkleTree::new(
         TreeKind::Trace,
         roots
@@ -255,18 +257,25 @@ impl CheckpointArtifactV2 {
     }
 
     pub fn validate(&self) -> Result<(), ArtifactErrorV2> {
+        self.validate_with_state().map(|_| ())
+    }
+
+    pub(crate) fn validate_with_state(&self) -> Result<CommittedStateV2, ArtifactErrorV2> {
         let first = self.pages.first().ok_or(ArtifactErrorV2::InvalidBatch)?;
         let transitions = self
             .pages
             .iter()
             .map(|page| page.transition.clone())
             .collect::<Vec<_>>();
-        let expected =
-            build_checkpoint_artifact_v2(&first.pre_state, self.checkpoint.er_slot, &transitions)?;
+        let (expected, state) = build_checkpoint_artifact_with_state_v2(
+            &first.pre_state,
+            self.checkpoint.er_slot,
+            &transitions,
+        )?;
         if expected != *self {
             return Err(ArtifactErrorV2::InvalidBatch);
         }
-        Ok(())
+        Ok(state)
     }
 }
 

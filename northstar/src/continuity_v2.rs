@@ -207,6 +207,9 @@ impl CommittedStateV2 {
     }
 
     pub fn apply_settlement_effects(&mut self, effects: &[Vec<u8>]) -> Result<(), StateErrorV2> {
+        if effects.is_empty() {
+            return self.validate_capacity();
+        }
         let mut next = self.clone();
         for encoded in effects {
             let effect = SettlementEffectV2::try_from_slice(encoded)
@@ -573,7 +576,17 @@ pub struct RecordedTransitionV2 {
 
 impl RecordedTransitionV2 {
     pub fn apply(&self, state: &mut CommittedStateV2) -> Result<(), StateErrorV2> {
-        if self.er_slot == 0 || state.opening()? != self.before {
+        let before = state.opening()?;
+        self.apply_from_opening(state, before)
+    }
+
+    // The prefix builder already computed this opening for the preceding step.
+    pub(crate) fn apply_from_opening(
+        &self,
+        state: &mut CommittedStateV2,
+        opening: StateRootOpeningV2,
+    ) -> Result<(), StateErrorV2> {
+        if self.er_slot == 0 || opening != self.before {
             return Err(StateErrorV2::InvalidPrestate);
         }
         let mut candidate = state.clone();

@@ -144,7 +144,7 @@ impl LineageCapsuleV2 {
             }
             let artifact: crate::checkpoint_v2::CheckpointArtifactV2 =
                 borsh::from_slice(&sealed.artifact)?;
-            artifact.validate().map_err(invalid)?;
+            let result = artifact.validate_with_state().map_err(invalid)?;
             if artifact.binding_hash().map_err(invalid)? != sealed.checkpoint_hash
                 || artifact.checkpoint.er_slot != sealed.er_slot
                 || artifact
@@ -162,10 +162,6 @@ impl LineageCapsuleV2 {
             }
             if let Some(plan) = &sealed.settlement_plan {
                 decode_settlement_plan(plan, sealed.er_slot)?;
-            }
-            let mut result = sealed.base.clone();
-            for transition in &sealed.transitions {
-                transition.apply(&mut result).map_err(invalid)?;
             }
             if sealed.accepted {
                 if result != state {
