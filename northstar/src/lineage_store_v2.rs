@@ -64,8 +64,14 @@ struct LineageCapsuleV2 {
     processed_transactions: std::collections::BTreeMap<[u8; 32], (u64, Vec<u8>)>,
 }
 
+struct QueueReplay {
+    state: CommittedStateV2,
+    tail_start: usize,
+    tail_base: CommittedStateV2,
+}
+
 impl LineageCapsuleV2 {
-    fn working_state(&self) -> io::Result<CommittedStateV2> {
+    fn replay(&self) -> io::Result<QueueReplay> {
         if self.version != FORMAT_VERSION {
             return Err(invalid("unsupported lineage store version"));
         }
@@ -82,7 +88,23 @@ impl LineageCapsuleV2 {
         {
             return Err(invalid("invalid retained transaction cache"));
         }
-        let mut state = self.checkpoint_prefix_state()?;
+        if let Some(head) = &self.accepted_head {
+            if self.accepted_state.root().map_err(invalid)? != head.state_root {
+                return Err(invalid("accepted lineage head differs from its snapshot"));
+            }
+        } else if self.accepted_state
+            != CommittedStateV2::new(*self.accepted_state.identity()).map_err(invalid)?
+        {
+            return Err(invalid("nonempty lineage state has no accepted L1 head"));
+        }
+        self.replay_queue(0, self.checkpoint_prefix_state()?)
+    }
+
+    fn replay_queue(
+        &self,
+        mut tail_start: usize,
+        mut state: CommittedStateV2,
+    ) -> io::Result<QueueReplay> {
         if self.unsealed.len() > MAX_QUEUED_TRANSITIONS_V2
             || self
                 .unsealed
@@ -97,28 +119,30 @@ impl LineageCapsuleV2 {
         }) {
             return Err(invalid("successor overlaps the checkpoint prefix"));
         }
-        let mut queued = self.unsealed.as_slice();
+        let mut queued = &self.unsealed[tail_start..];
+        let mut tail_base = state.clone();
         while !queued.is_empty() {
             let len = prefix_len(queued);
             let (batch, rest) = queued.split_at(len);
             let last = batch
                 .last()
                 .ok_or_else(|| invalid("one ER slot exceeds the checkpoint transition limit"))?;
-            state = build_checkpoint_artifact_with_state_v2(&state, last.er_slot, batch)
+            let result = build_checkpoint_artifact_with_state_v2(&state, last.er_slot, batch)
                 .map_err(invalid)?
                 .1;
+            if rest.is_empty() {
+                tail_base = state;
+            } else {
+                tail_start += len;
+            }
+            state = result;
             queued = rest;
         }
-        if let Some(head) = &self.accepted_head {
-            if self.accepted_state.root().map_err(invalid)? != head.state_root {
-                return Err(invalid("accepted lineage head differs from its snapshot"));
-            }
-        } else if self.accepted_state
-            != CommittedStateV2::new(*self.accepted_state.identity()).map_err(invalid)?
-        {
-            return Err(invalid("nonempty lineage state has no accepted L1 head"));
-        }
-        Ok(state)
+        Ok(QueueReplay {
+            state,
+            tail_start,
+            tail_base,
+        })
     }
 
     fn transition_slot_floor(&self) -> Option<u64> {
@@ -213,7 +237,7 @@ impl Drop for LineageFileLock {
 pub struct CheckpointLineageStoreV2 {
     directory: PathBuf,
     capsule: LineageCapsuleV2,
-    working_state: CommittedStateV2,
+    replay: QueueReplay,
     poisoned: bool,
     _lock: LineageFileLock,
 }
@@ -302,11 +326,11 @@ impl CheckpointLineageStoreV2 {
                 processed_transactions: std::collections::BTreeMap::new(),
             }
         };
-        let working_state = capsule.working_state()?;
+        let replay = capsule.replay()?;
         let mut store = Self {
             directory: directory.to_path_buf(),
             capsule,
-            working_state,
+            replay,
             poisoned: false,
             _lock: lock,
         };
@@ -405,12 +429,12 @@ impl CheckpointLineageStoreV2 {
     }
 
     pub fn working_state(&self) -> io::Result<CommittedStateV2> {
-        Ok(self.working_state.clone())
+        Ok(self.replay.state.clone())
     }
 
     #[cfg(feature = "vrf-relay")]
     pub(crate) fn working_state_ref(&self) -> &CommittedStateV2 {
-        &self.working_state
+        &self.replay.state
     }
     pub fn sealed(&self) -> Option<&SealedCheckpointV2> {
         self.capsule.sealed.as_ref()
@@ -508,13 +532,14 @@ impl CheckpointLineageStoreV2 {
                 "checkpoint admission window is closed or full",
             ));
         }
-        let mut state = self.working_state()?;
         let mut next = self.capsule.clone();
         for transition in transitions {
-            transition.apply(&mut state).map_err(invalid)?;
             if let TransitionPayloadV2::Execution { transaction, .. }
             | TransitionPayloadV2::TokenIngress { transaction, .. } = &transition.payload
             {
+                if transition.er_slot == 0 || transaction.is_empty() || transaction.len() > 1_232 {
+                    return Err(invalid("invalid retained transaction cache"));
+                }
                 let hash = hash_parts(&[transaction]);
                 if next.processed_transactions.contains_key(&hash) {
                     return Err(io::Error::new(
@@ -532,7 +557,10 @@ impl CheckpointLineageStoreV2 {
             }
             next.unsealed.push(transition);
         }
-        self.commit(next)
+        // Only the last group can change its slot boundary on append. Rebuild its full
+        // evidence, including the DA bound. Every other mutation and restart replays from L1.
+        let replay = next.replay_queue(self.replay.tail_start, self.replay.tail_base.clone())?;
+        self.persist(next, replay)
     }
 
     pub fn seal(
@@ -674,7 +702,12 @@ impl CheckpointLineageStoreV2 {
         self.commit(next)
     }
 
-    fn commit(&mut self, mut next: LineageCapsuleV2) -> io::Result<()> {
+    fn commit(&mut self, next: LineageCapsuleV2) -> io::Result<()> {
+        let replay = next.replay()?;
+        self.persist(next, replay)
+    }
+
+    fn persist(&mut self, mut next: LineageCapsuleV2, replay: QueueReplay) -> io::Result<()> {
         if self.poisoned {
             return Err(io::Error::other("lineage persistence is unavailable"));
         }
@@ -683,13 +716,12 @@ impl CheckpointLineageStoreV2 {
             .sequence
             .checked_add(1)
             .ok_or_else(|| invalid("lineage sequence exhausted"))?;
-        let working_state = next.working_state()?;
         if let Err(error) = self.install(&next) {
             self.poisoned = true;
             return Err(error);
         }
         self.capsule = next;
-        self.working_state = working_state;
+        self.replay = replay;
         Ok(())
     }
 
