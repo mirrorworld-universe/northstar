@@ -208,18 +208,23 @@ impl PendingSettlementSubmission {
     }
 
     fn status(&self, bank: &Bank) -> PendingSettlementStatus {
-        if self
-            .signatures
-            .iter()
-            .any(|signature| matches!(bank.get_signature_status(signature), Some(Err(_))))
-        {
+        // The shared status cache may already contain a later root. Only advance
+        // the plan if this bank also contains the corresponding account writes.
+        if self.signatures.iter().any(|signature| {
+            matches!(
+                bank.get_signature_status_processed_since_parent(signature),
+                Some(Err(_))
+            )
+        }) {
             return PendingSettlementStatus::Failed;
         }
         if !self.signatures.is_empty()
-            && self
-                .signatures
-                .iter()
-                .all(|signature| matches!(bank.get_signature_status(signature), Some(Ok(()))))
+            && self.signatures.iter().all(|signature| {
+                matches!(
+                    bank.get_signature_status_processed_since_parent(signature),
+                    Some(Ok(()))
+                )
+            })
         {
             return PendingSettlementStatus::Confirmed;
         }
@@ -851,25 +856,32 @@ impl NorthStarService {
                             }
                         }
                     }
-                    let poll_writes = local_ordered_writes
-                        && pending_settlement
-                            .as_ref()
-                            .is_some_and(PendingSettlementSubmission::has_next_chunk);
-                    let timeout = Duration::from_millis(if poll_writes { 2 } else { 500 });
-                    let frozen_banks = match recv_frozen_bank_batch(&receiver, timeout) {
-                        Ok(banks) => banks,
-                        Err(RecvTimeoutError::Disconnected) => break,
-                        Err(RecvTimeoutError::Timeout) if poll_writes => {
-                            if let (Some(pending), Some(sender)) =
-                                (pending_settlement.as_mut(), settlement_sender.as_ref())
-                            {
-                                let working = bank_forks.read().unwrap().working_bank();
-                                pending.dispatch_local_chunk(&manager, &working, sender);
+                    if local_ordered_writes
+                        && let (Some(pending), Some(sender)) =
+                            (pending_settlement.as_mut(), settlement_sender.as_ref())
+                    {
+                        // Bound the time spent following local writes even when frozen-bank
+                        // notifications arrive faster than the runtime can reanchor.
+                        let deadline = Instant::now() + Duration::from_millis(125);
+                        while pending.has_next_chunk() && Instant::now() < deadline {
+                            let working = bank_forks.read().unwrap().working_bank();
+                            if pending.signatures.first().is_none_or(|signature| {
+                                working.get_signature_status_slot(signature).is_some_and(
+                                    |(slot, result)| slot != working.slot() || result.is_err(),
+                                )
+                            }) {
+                                break;
                             }
-                            continue;
+                            pending.dispatch_local_chunk(&manager, &working, sender);
+                            std::thread::sleep(Duration::from_millis(2));
                         }
-                        Err(RecvTimeoutError::Timeout) => continue,
-                    };
+                    }
+                    let frozen_banks =
+                        match recv_frozen_bank_batch(&receiver, Duration::from_millis(500)) {
+                            Ok(banks) => banks,
+                            Err(RecvTimeoutError::Disconnected) => break,
+                            Err(RecvTimeoutError::Timeout) => continue,
+                        };
                     if frozen_banks.is_empty() {
                         continue;
                     }
@@ -1412,6 +1424,24 @@ mod tests {
             &bank,
         ));
         assert!(pending_settlement.is_none());
+    }
+
+    #[test]
+    fn settlement_status_does_not_skip_ahead_of_bank_accounts() {
+        let bank = create_processable_test_bank();
+        let child = Bank::new_from_parent(bank.clone(), SlotLeader::new_unique(), bank.slot() + 1);
+        let tx = signed_test_transfer(&bank, &Keypair::new());
+        bank.status_cache.write().unwrap().insert(
+            &bank.last_blockhash(),
+            tx.signatures[0],
+            child.slot(),
+            Ok(()),
+        );
+        bank.status_cache.write().unwrap().add_root(child.slot());
+        assert!(bank.get_signature_status(&tx.signatures[0]).is_some());
+        let pending = pending_test_submission(&bank, bank.last_blockhash(), tx);
+        assert_eq!(pending.status(&bank), PendingSettlementStatus::Pending);
+        assert_eq!(pending.status(&child), PendingSettlementStatus::Confirmed);
     }
 
     #[test]
