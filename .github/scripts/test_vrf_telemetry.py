@@ -298,6 +298,20 @@ class QualifiedNativeBinding(unittest.TestCase):
         self.save(self.control / 'installed.json', {'sha256': '0' * 64})
         with self.assertRaises(ValueError): self.bind()
 
+    def test_signer_maintenance_uses_only_the_pinned_qualified_plan_not_the_selection_file(self):
+        self.save(telemetry.PROFILE, self.profile | {'context': 'a' * 64})
+        with self.assertRaises(ValueError):
+            self.bind()
+        plan_sha = telemetry.checksum(self.plan)
+        binding, owner, profile = telemetry.qualified_plan_binding(self.revision, plan_sha, self.values, full_hash=True)
+        self.assertEqual(binding['plan_sha256'], plan_sha)
+        self.assertEqual(profile, self.profile)
+        with self.assertRaisesRegex(ValueError, 'qualified plan digest'):
+            telemetry.qualified_plan_binding(self.revision, '0' * 64, self.values, full_hash=True)
+        configuration = Path(self.plan['desired']['arguments'][-1]); configuration.chmod(0o600); configuration.write_text('{}')
+        with self.assertRaisesRegex(ValueError, 'installed_relay_configuration'):
+            telemetry.qualified_plan_binding(self.revision, plan_sha, self.values, full_hash=True)
+
     def test_replaced_dropin_cannot_override_the_qualified_plan_arguments(self):
         dropin = telemetry.DROPIN
         altered = dropin.read_text()

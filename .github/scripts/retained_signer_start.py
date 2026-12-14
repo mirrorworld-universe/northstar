@@ -21,10 +21,10 @@ ER_RPC = 'http://127.0.0.1:8910'
 L1_RPC = 'http://127.0.0.1:8899'
 ER_GENESIS = '1' * 32
 LOCKS = (telemetry.STATE.with_name('continuity-v2-deploy.lock'), relay.PROFILE.parent / 'operator.lock')
-LIFECYCLE = ('ActiveState', 'SubState', 'MainPID', 'Result', 'ExecMainCode', 'ExecMainStatus', 'UnitFileState')
-SIGNER_FIELDS = (*LIFECYCLE, 'LoadState', 'ExecStart', 'FragmentPath', 'DropInPaths', 'InvocationID',
-                 'ExecMainStartTimestampMonotonic', 'ExecMainExitTimestampMonotonic', 'InactiveEnterTimestampMonotonic',
-                 'NeedDaemonReload', 'DynamicUser', 'Restart', 'NRestarts', 'NoNewPrivileges')
+LIFECYCLE = ('ActiveState', 'SubState', 'MainPID', 'Result', 'ExecMainCode', 'ExecMainStatus', 'UnitFileState',
+             'ExecMainStartTimestampMonotonic', 'ExecMainExitTimestampMonotonic')
+SIGNER_FIELDS = (*LIFECYCLE, 'LoadState', 'ExecStart', 'FragmentPath', 'DropInPaths', 'InvocationID', 'LogNamespace',
+                 'InactiveEnterTimestampMonotonic', 'NeedDaemonReload', 'DynamicUser', 'Restart', 'NRestarts', 'NoNewPrivileges')
 NATIVE_FIELDS = ('MainPID', 'InvocationID', 'ExecStart', 'ActiveState', 'SubState', 'NRestarts')
 
 
@@ -53,8 +53,12 @@ def lifecycle_report(raw):
     return {key: values[key] for key in LIFECYCLE if re.fullmatch('[a-zA-Z0-9_-]{1,48}', values.get(key, ''))}
 
 
-def startup_evidence():
+def startup_evidence(service):
     command = ['journalctl', '--boot', '--unit', handoff.SIGNER, '--no-pager', '--lines=32', '--output=cat']
+    namespace = next((line[13:] for line in service.splitlines() if line.startswith('LogNamespace=')), '')
+    if namespace:
+        require(re.fullmatch('[a-zA-Z0-9_.-]{1,64}', namespace), 'signer journal namespace differs')
+        command.append('--namespace=' + namespace)
     code, raw, limited = telemetry.bounded_command(command, 64 * 1024, 5)
     if code != 0 or limited is not None:
         return {'observed': False}
@@ -64,16 +68,14 @@ def startup_evidence():
         (b'request signer configuration rejected', 'configuration_rejected'),
         (b'request signer admission failed', 'admission_rejected'), (b'permission denied', 'permission_denied'),
         (b'address already in use', 'listener_in_use'), (b'worker thread', 'worker_thread_error'),
+        (b'connection refused', 'dependency_connection_refused'),
     ) if marker in text]}
 
 
 def native_binding(revision, plan_sha, owner):
-    raw_profile = telemetry.read_bounded(relay.PROFILE, 65536, owner)
-    digest = sha256(raw_profile).hexdigest()
     values = telemetry.properties()
-    binding, native_owner = telemetry.qualified_binding(revision, digest, values, full_hash=True)
-    require(binding['plan_sha256'] == plan_sha, 'Native qualification plan digest differs')
-    profile = json.loads(raw_profile)
+    binding, native_owner, profile = telemetry.qualified_plan_binding(revision, plan_sha, values, full_hash=True)
+    require(telemetry.STATE.lstat().st_uid == owner, 'Native control owner changed')
     relay.validate(profile, binding, ER_GENESIS, L1_RPC, ER_RPC)
     require(relay.confirmed(profile), 'only an already-qualified confirmed-ER signer can be started')
     require(telemetry.rpc(8899, 'getGenesisHash').get('value') == DEVNET
@@ -144,10 +146,26 @@ def wait_ready(profile, selected):
     raise ValueError('retained signer authenticated readiness timed out')
 
 
+def reviewable_stop(state, evidence):
+    if state.get('MainPID') != '0':
+        return None
+    if (state.get('ActiveState'), state.get('SubState'), state.get('Result')) == ('inactive', 'dead', 'success'):
+        return 'reviewable_stopped_signer'
+    flags = set(evidence.get('markers', []))
+    if (all(state.get(key) == value for key, value in {
+            'ActiveState': 'failed', 'SubState': 'failed', 'Result': 'exit-code',
+            'ExecMainCode': '1', 'ExecMainStatus': '1', 'UnitFileState': 'enabled',
+        }.items()) and re.fullmatch('[1-9][0-9]{0,19}', state.get('ExecMainExitTimestampMonotonic', ''))
+            and not flags.intersection({'configuration_rejected', 'systemd_start_failure', 'permission_denied',
+                                        'listener_in_use', 'worker_thread_error'})):
+        return 'reviewable_failed_signer'
+    return None
+
+
 def inspect_or_start(revision, plan_sha, start_sha, owner, report):
     raw = systemd_signer()
     report['before'] = lifecycle_report(raw)
-    report['startup_evidence'] = startup_evidence()
+    report['startup_evidence'] = startup_evidence(raw)
     binding, profile, native_owner, native = native_binding(revision, plan_sha, owner)
     report.update(native_revision=revision, native_plan_sha256=plan_sha, session=binding['session'], context=binding['context'])
     selected = installation(profile, binding, owner)
@@ -160,16 +178,16 @@ def inspect_or_start(revision, plan_sha, start_sha, owner, report):
     if state['ActiveState'] == 'active':
         report.update(status='already_ready', signer=verified_ready(profile, selected))
         return
-    if not all(state.get(key) == value for key, value in {
-        'ActiveState': 'inactive', 'SubState': 'dead', 'MainPID': '0', 'Result': 'success',
-    }.items()):
-        require(not start_sha, 'only a cleanly stopped signer may start; reconcile the observed failure first')
+    status = reviewable_stop(state, report['startup_evidence'])
+    if status is None:
+        require(not start_sha, 'signer stop evidence requires separate reconciliation')
         report['status'] = 'stopped_not_startable'
         return
     boot = Path('/proc/sys/kernel/random/boot_id').read_text().strip()
     review = handoff.checksum({'version': 1, 'boot': boot, 'state': state, 'native': binding,
-                              'journal_writer': writer, 'admissions_sha256': admissions_sha})
-    report.update(status='reviewable_stopped_signer', signer_start_sha256=review)
+                              'journal_writer': writer, 'admissions_sha256': admissions_sha,
+                              'startup_evidence': report['startup_evidence']})
+    report.update(status=status, signer_start_sha256=review)
     if not start_sha:
         return
     require(start_sha == review, 'reviewed stopped signer state changed')
@@ -209,7 +227,8 @@ def main():
         report.update(status='stopped_on_guard', error=str(error) if type(error) is ValueError else type(error).__name__)
         if report['signer_start_offers']:
             try:
-                report.update(after=lifecycle_report(systemd_signer()), startup_evidence=startup_evidence())
+                raw = systemd_signer()
+                report.update(after=lifecycle_report(raw), startup_evidence=startup_evidence(raw))
             except (OSError, ValueError, subprocess.SubprocessError):
                 pass
         result = 1

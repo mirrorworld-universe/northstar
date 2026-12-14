@@ -16,7 +16,7 @@ on:
         required: true
         type: string
       signer_start_sha256:
-        description: Reviewed stopped signer digest (leave empty for read-only inspection)
+        description: Reviewed signer start digest (leave empty for read-only inspection)
         required: false
         type: string
 

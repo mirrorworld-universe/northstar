@@ -277,9 +277,8 @@ def properties():
     return result
 
 
-def qualified_binding(revision, expected_profile, values, full_hash=False):
-    require(isinstance(revision, str) and re.fullmatch('[a-f0-9]{40}', revision)
-            and isinstance(expected_profile, str) and re.fullmatch('[a-f0-9]{64}', expected_profile), 'binding_selector')
+def qualified_plan(revision):
+    require(isinstance(revision, str) and re.fullmatch('[a-f0-9]{40}', revision), 'binding_selector')
     owner = STATE.lstat().st_uid
     require(owner > 0, 'native_owner')
     for path in (STATE, STATE / 'upgrades', STATE / 'upgrades' / revision): directory(path, owner)
@@ -297,10 +296,28 @@ def qualified_binding(revision, expected_profile, values, full_hash=False):
             and report.get('vrf_relay_enabled') is True and plan.get('l1_rpc_profile') == 'full'
             and type(plan['desired'].get('uid')) is int and plan['desired']['uid'] > 0
             and integer(plan['desired'].get('gid')), 'qualified_native_record')
+    return namespace, owner, plan, plan_sha, installed
+
+
+def qualified_binding(revision, expected_profile, values, full_hash=False):
+    require(isinstance(expected_profile, str) and re.fullmatch('[a-f0-9]{64}', expected_profile), 'binding_selector')
+    namespace, owner, plan, plan_sha, installed = qualified_plan(revision)
     directory(PROFILE.parent, owner)
     raw_profile = read_bounded(PROFILE, 65536, owner)
     require(hashlib.sha256(raw_profile).hexdigest() == expected_profile, 'profile_digest')
-    profile = json.loads(raw_profile)
+    return installed_binding(namespace, plan, plan_sha, installed, json.loads(raw_profile), expected_profile, values, full_hash)
+
+
+def qualified_plan_binding(revision, expected_plan, values, full_hash=False):
+    namespace, _, plan, plan_sha, installed = qualified_plan(revision)
+    require(plan_sha == expected_plan, 'qualified plan digest differs')
+    # The selection file may stage a different profile for a future activation.
+    profile = plan.get('vrf_relay')
+    binding, owner = installed_binding(namespace, plan, plan_sha, installed, profile, checksum(profile), values, full_hash)
+    return binding, owner, profile
+
+
+def installed_binding(namespace, plan, plan_sha, installed, profile, profile_sha, values, full_hash):
     require(isinstance(profile, dict) and profile == plan.get('vrf_relay') and profile.get('context') == plan['identity']['context']
             and isinstance(profile.get('configuration'), dict)
             and all(isinstance(profile['configuration'].get(key), dict) for key in ('worker', 'signer')), 'retained_profile')
@@ -344,7 +361,7 @@ def qualified_binding(revision, expected_profile, values, full_hash=False):
             and all(public_key(plan['identity'].get(key)) for key in ('session', 'portal', 'token_bridge', 'validator'))
             and isinstance(plan['identity'].get('context'), str)
             and re.fullmatch('[a-f0-9]{64}', plan['identity']['context']), 'public_binding_schema')
-    return {'native_revision': revision, 'plan_sha256': plan_sha, 'profile_sha256': expected_profile, 'session': plan['identity']['session'],
+    return {'native_revision': namespace.name, 'plan_sha256': plan_sha, 'profile_sha256': profile_sha, 'session': plan['identity']['session'],
             'portal': plan['identity']['portal'], 'token_bridge': plan['identity']['token_bridge'], 'validator': plan['identity']['validator'],
             'context': plan['identity']['context'], 'native_owner_uid': owner, 'native_owner_gid': plan['desired']['gid'],
             'coordinator': worker['coordinator'], 'consumer': worker['allowed_consumers'][0],
