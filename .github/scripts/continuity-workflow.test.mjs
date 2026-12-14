@@ -5,6 +5,26 @@ const workflow = Bun.YAML.parse(await Bun.file(new URL('../workflows/ci.yml', im
 const deployment = workflow.jobs.deploy;
 const steps = deployment.steps;
 
+test('signer maintenance is a separate manual CD operation on the trusted devnet runner', () => {
+  expect(workflow.on.workflow_dispatch.inputs.signer_start_sha256.required).toBe(false);
+  expect(workflow.concurrency['cancel-in-progress']).toContain("github.event_name != 'workflow_dispatch'");
+  const maintenance = workflow.jobs.retained_signer;
+  expect(maintenance.if).toContain("github.event_name == 'workflow_dispatch'");
+  expect(maintenance.if).toContain("github.repository == 'mirrorworld-universe/northstar'");
+  expect(maintenance.if).toContain("github.ref == 'refs/heads/master'");
+  expect(maintenance['runs-on']).toEqual({ group: 'validator', labels: 'devnet' });
+  const run = maintenance.steps.find(step => step.id === 'retained_signer');
+  expect(run.env.START_SHA256).toBe('${{ inputs.signer_start_sha256 }}');
+  expect(run.run).toContain('retained_signer_start.py');
+  expect(run.run).toContain('--start-sha256 "$START_SHA256"');
+  expect(run.run).not.toMatch(/continuity_devnet\.py|systemctl|--stage/);
+  for (const name of ['fmt', 'clippy', 'test', 'network-prover']) {
+    expect(workflow.jobs[name].if).toBe("github.event_name != 'workflow_dispatch'");
+  }
+  expect(deployment.if).toContain("github.event_name == 'push'");
+  expect(deployment.needs).toEqual(['fmt', 'clippy', 'test']);
+});
+
 test('native validation uses a pinned supported Ubuntu image', () => {
   for (const name of ['fmt', 'clippy', 'test', 'network-prover']) {
     expect(workflow.jobs[name]['runs-on']).toBe('ubuntu-24.04');

@@ -212,6 +212,23 @@ checks do not restart the signer or change the receipt, journal, or policy.
 Neither Native readiness nor the handoff receipt qualifies a fresh VRF callback.
 Further policy transitions require separate reconciliation.
 
+### Start a cleanly stopped confirmed signer through CD
+
+Manually run `ci.yml` on `master` with the running validator's `native_revision`
+and `native_plan_sha256` from its successful Native report. Leave
+`signer_start_sha256` empty for read-only inspection. If the report says
+`reviewable_stopped_signer`, review the observed state and dispatch again with
+that exact digest. The runner rechecks the qualified Native installation, the
+unchanged signer unit, binary, policy binding, and admissions journal under the
+Native and signer operator locks. It starts only that signer, once, and checks
+its authenticated `trusted_er_confirmed` readiness. An active signer is not
+restarted; a failed, changed, or ambiguous installation is not started.
+
+This path never enables the unit at boot, deploys programs, starts/stops Native,
+or writes signer keys, configuration, or journals. Normal relay processing can
+resume after the signer starts. Retry the ordinary release deploy after signer
+readiness; run a separate callback test for VRF qualification.
+
 ## Native L1 account indexes
 
 `--upgrade-existing --l1-rpc-profile full` records unrestricted `program-id`,
