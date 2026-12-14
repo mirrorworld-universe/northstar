@@ -515,13 +515,18 @@ def signer_command(er_rpc=None):
     return command
 
 
-def signer_service(raw, command):
+def signer_service_spec(raw, command):
     properties = dict(line.split('=', 1) for line in raw.splitlines() if '=' in line)
     require(properties.get('FragmentPath') == str(SIGNER_UNIT) and properties.get('DropInPaths') == '',
             'retained signer effective unit or drop-ins differ')
     commands = re.findall(r'argv\[\]=([^;]*);', properties.get('ExecStart', ''))
     require(len(commands) == 1 and shlex.split(commands[0]) == command,
             'retained signer effective start arguments differ')
+    return properties
+
+
+def signer_service(raw, command):
+    properties = signer_service_spec(raw, command)
     pid = properties.get('MainPID', '')
     require(re.fullmatch('[1-9][0-9]{0,9}', pid), 'retained signer has no live PID')
     return properties
