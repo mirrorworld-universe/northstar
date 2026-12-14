@@ -1,0 +1,47 @@
+name: Sponsor the public devnet VRF retest
+
+on:
+  workflow_dispatch:
+    inputs:
+      funding_review_sha256:
+        description: Exact review from the read-only run (leave blank to inspect)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: public-vrf-retest-ab7b
+  cancel-in-progress: false
+
+jobs:
+  sponsor:
+    if: github.repository == 'mirrorworld-universe/northstar' && github.ref == 'refs/heads/master' && github.run_attempt == '1'
+    runs-on:
+      group: validator
+      labels: devnet
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Review or submit the sole bounded devnet transfer
+        id: sponsor
+        env:
+          REVIEW_SHA256: ${{ inputs.funding_review_sha256 }}
+        run: |
+          set -euo pipefail
+          umask 077
+          test "$RUNNER_ENVIRONMENT" = self-hosted && test "$RUNNER_NAME" = sonic-runner-devnet
+          [[ -z "$REVIEW_SHA256" || "$REVIEW_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          sudo -n python3 -B .github/scripts/public_vrf_retest_funding.py --review-sha256 "$REVIEW_SHA256" \
+            | tee "$RUNNER_TEMP/public-vrf-retest-funding.json"
+      - name: Retain the public funding report
+        if: always() && steps.sponsor.outcome != 'skipped'
+        uses: actions/upload-artifact@v4
+        with:
+          name: public-vrf-retest-funding-${{ github.run_id }}
+          path: ${{ runner.temp }}/public-vrf-retest-funding.json
+          if-no-files-found: warn
+          retention-days: 7
