@@ -1,6 +1,7 @@
 import copy
 import hashlib
 import json
+import os
 import tempfile
 from pathlib import Path
 from types import SimpleNamespace
@@ -498,6 +499,117 @@ class HandoffTests(unittest.TestCase):
         accounts[value['coordinator_after']['programdata']]['raw']+=b'changed'
         with patch.object(handoff,'read_receipt',return_value=value),self.assertRaises(ValueError):
             handoff.admit(upgrade,profile,previous,before,False)
+
+    def confirmed_restart_fixture(self):
+        value, previous, _, before, upgrade, files, _, _ = self.fixture()
+        profile = copy.deepcopy(previous)
+        profile['configuration']['version'] = 2
+        profile['confirmed_signer'] = {key: value['signer'][key] for key in ('binary_sha256', 'unit_sha256', 'pid')}
+        profile['confirmed_signer']['source_revision'] = value['source_revision']
+        profile['confirmed_signer']['relay_source_revision'] = value['relay_source_revision']
+        worker = profile['configuration']['worker']
+        digest, commitment = relay.expected_signer(profile)
+        state = {'pid': 43, 'invocation_id': 'ab' * 16}
+        attested = {**state, 'uid': files[str(handoff.ADMISSIONS)]['uid'], 'binary_sha256': value['signer']['binary_sha256'],
+                    'info': {'version': 1, 'public_key': worker['vrf_public_key'], 'policy_sha256': digest,
+                             'commitment': commitment, 'arbitrary_alpha': False}}
+        execute = upgrade.ops.execute
+
+        def running(command, **_):
+            if command[:2] == ['sudo', '-n']:
+                self.assertEqual(list(map(str, command[-2:])), ['confirmed-signer-runtime', value['source_revision']])
+                return json.dumps(attested)
+            result = execute(command)
+            if command[0] == 'systemctl':
+                return (result.replace('MainPID=9\n', f'MainPID={state["pid"]}\n')
+                        .replace(' ; }', f' --confirmed-er-rpc {worker["rpc_url"]} ; }}')
+                        + f'InvocationID={state["invocation_id"]}\n')
+            return result
+
+        upgrade.ops.execute = running
+        return value, profile, previous, before, upgrade, files, state, attested
+
+    def test_carried_confirmed_profile_reverifies_unchanged_signer_after_restart(self):
+        value, profile, _, before, upgrade, files, state, _ = self.confirmed_restart_fixture()
+        files[str(handoff.ADMISSIONS)]['sha256'] = '00' * 32
+        files[str(relay.JOURNAL/'public-state.json')]['sha256'] = '00' * 32
+        with patch.object(handoff, 'read_receipt', return_value=value):
+            handoff.admit(upgrade, profile, profile, before, True)
+        self.assertEqual(upgrade.program_floor, 50)
+        self.assertNotEqual(state['pid'], profile['confirmed_signer']['pid'])
+        self.assertEqual(profile['confirmed_signer']['pid'], value['signer']['pid'])
+
+    def test_new_confirmed_handoff_still_requires_reviewed_pid(self):
+        value, profile, previous, before, upgrade, _, _, _ = self.confirmed_restart_fixture()
+        with patch.object(handoff, 'read_receipt', return_value=value), self.assertRaisesRegex(ValueError, 'handoff PID differs'):
+            handoff.admit(upgrade, profile, previous, before, False)
+
+    def test_carried_confirmed_profile_rejects_runtime_or_policy_drift(self):
+        value, profile, _, before, upgrade, _, state, attested = self.confirmed_restart_fixture()
+        cases = ((attested, 'pid', 44), (attested, 'invocation_id', 'cd'*16), (attested, 'uid', 1000),
+                 (attested, 'binary_sha256', '00'*32), (attested['info'], 'policy_sha256', '00'*32),
+                 (attested['info'], 'commitment', 'finalized_portal_checkpoint_membership'),
+                 (attested['info'], 'arbitrary_alpha', True))
+        with patch.object(handoff, 'read_receipt', return_value=value):
+            for target, key, wrong in cases:
+                with self.subTest(key=key), patch.dict(target, {key: wrong}), self.assertRaises(ValueError):
+                    handoff.admit(upgrade, profile, profile, before, True)
+            handoff.admit(upgrade, profile, profile, before, True)
+            state.update(pid=44, invocation_id='cd'*16)
+            attested.update(state)
+            with self.assertRaisesRegex(ValueError, 'invocation changed during the Native upgrade'):
+                handoff.admit(upgrade, profile, profile, before, True)
+
+    def test_confirmed_runtime_binds_the_running_elf_and_authentication_to_one_invocation(self):
+        source = '3'*40
+        pid, uid = 43, os.getuid() or 65000
+        with tempfile.TemporaryDirectory() as temporary, patch.object(handoff.os, 'geteuid', return_value=0):
+            root = Path(temporary)
+            binary = root/source/'vrf-request-signer'
+            binary.parent.mkdir(); binary.write_bytes(b'\x7fELFfixture'); binary.chmod(0o500)
+            journal = root/'admissions.json'
+            journal.write_bytes(b'{}'); journal.chmod(0o600)
+            proc = root/'proc'/str(pid)
+            proc.mkdir(parents=True)
+            (proc/'exe').symlink_to(binary)
+            (proc/'status').write_text(f'Uid:\t{uid}\t{uid}\t{uid}\t{uid}\n')
+            current = root/'current'
+            lstat = Path.lstat
+
+            def owned(path):
+                observed = lstat(path)
+                if path in (binary, journal):
+                    return SimpleNamespace(st_mode=observed.st_mode, st_dev=observed.st_dev, st_ino=observed.st_ino,
+                                           st_uid=0 if path == binary else uid)
+                return observed
+
+            with patch.object(handoff, 'SIGNER_CURRENT', current), patch.object(handoff, 'ADMISSIONS', journal), \
+                    patch.object(handoff, 'PROC', proc.parent), patch.object(Path, 'lstat', owned), \
+                    patch.object(relay, 'public_info', return_value={'fixture': True}) as info:
+                command = handoff.signer_command('http://127.0.0.1:8910')
+                (proc/'cmdline').write_bytes(b'\0'.join(map(os.fsencode, command))+b'\0')
+                invocation = 'ab'*16
+                show = (f'MainPID={pid}\nInvocationID={invocation}\nFragmentPath={handoff.SIGNER_UNIT}\n'
+                        'DropInPaths=\nActiveState=active\nSubState=running\nDynamicUser=yes\nRestart=no\nNRestarts=0\n'
+                        'ExecStart={ argv[]='+' '.join(command)+' ; }\n')
+                with patch.object(handoff.subprocess, 'check_output', side_effect=[show, show]):
+                    self.assertEqual(handoff.confirmed_signer_runtime(source),
+                                     {'pid': pid, 'invocation_id': invocation, 'uid': uid,
+                                      'binary_sha256': hashlib.sha256(binary.read_bytes()).hexdigest(), 'info': {'fixture': True}})
+                with patch.object(handoff.subprocess, 'check_output', side_effect=[show, show.replace(invocation, 'cd'*16)]), \
+                        self.assertRaisesRegex(ValueError, 'changed during authenticated inspection'):
+                    handoff.confirmed_signer_runtime(source)
+                for changed in (show.replace('DropInPaths=\n', 'DropInPaths=/new.conf\n'),
+                                show.replace('--confirmed-er-rpc', '--other-rpc')):
+                    with self.subTest(runtime=changed), patch.object(handoff.subprocess, 'check_output', return_value=changed), \
+                            self.assertRaises(ValueError):
+                        handoff.confirmed_signer_runtime(source)
+                other = root/'same-bytes'
+                other.write_bytes(binary.read_bytes())
+                (proc/'exe').unlink(); (proc/'exe').symlink_to(other)
+                with patch.object(handoff.subprocess, 'check_output', return_value=show), self.assertRaisesRegex(ValueError, 'pinned executable'):
+                    handoff.confirmed_signer_runtime(source)
+                self.assertEqual(info.call_count, 2)
 
     def test_receipt_needs_qualified_plan_bound_install_start_and_report_evidence(self):
         value,profile,previous,before,upgrade,*_=self.fixture()

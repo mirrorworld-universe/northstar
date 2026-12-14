@@ -200,10 +200,14 @@ def preflight(upgrade, profile):
             and properties.get("Restart")=="no" and properties.get("NRestarts")=="0" and properties.get("MainPID", "0").isdigit()
             and int(properties["MainPID"])>0,"isolated signer service is not independently ready")
     info=json.loads(upgrade.ops.execute(["sudo","-n","python3","-B",Path(__file__).resolve(),"info"]))
-    digest, commitment = expected_signer(profile)
-    require(info.get("version")==1 and info.get("public_key")==profile["configuration"]["worker"]["vrf_public_key"]
-            and info.get("policy_sha256")==digest and info.get("commitment")==commitment
-            and info.get("arbitrary_alpha") is False,"isolated signer policy differs")
+    verify_signer_info(info, profile['configuration']['worker']['vrf_public_key'], *expected_signer(profile))
+
+
+def verify_signer_info(info, public_key, digest, commitment):
+    require(isinstance(info, dict) and type(info.get('version')) is int and info['version'] == 1
+            and info.get('public_key') == public_key and info.get('policy_sha256') == digest
+            and info.get('commitment') == commitment and info.get('arbitrary_alpha') is False,
+            'isolated signer policy differs')
 
 
 def install(upgrade):
