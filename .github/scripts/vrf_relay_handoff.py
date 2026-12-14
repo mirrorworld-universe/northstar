@@ -7,8 +7,9 @@ import stat
 from pathlib import Path
 import re
 import shlex
+import subprocess
 
-from continuity_rollout_state import canonical, checked_directory, private_json, require, DEVNET
+from continuity_rollout_state import canonical, checked_directory, file_hash, private_json, require, DEVNET
 from continuity_devnet import LOADER, public_bytes
 
 ROOT = Path('/solana/northstar/vrf-isolated/upgrade-receipts')
@@ -17,6 +18,7 @@ SIGNER_CONFIG = Path('/etc/northstar-vrf-request-signer/config.json')
 SIGNER_UNIT = Path('/etc/systemd/system') / SIGNER
 SIGNER_CURRENT = Path('/opt/northstar-vrf-request-signer/current')
 ADMISSIONS = Path('/var/lib/private/northstar-vrf-request-signer/admissions/admissions.json')
+PROC = Path('/proc')
 LIMIT = 8_000_000_000
 FIELDS = {
     'version','kind','result','source_revision','relay_source_revision','target_native_revision',
@@ -506,10 +508,76 @@ def qualified_recovery_signer_pid(upgrade,value,profile,checked,carried):
     return ready['pid']
 
 
+def signer_command(er_rpc=None):
+    command = [str(SIGNER_CURRENT/'vrf-request-signer'), '--config', str(SIGNER_CONFIG)]
+    if er_rpc is not None:
+        command.extend(['--confirmed-er-rpc', er_rpc])
+    return command
+
+
+def signer_service(raw, command):
+    properties = dict(line.split('=', 1) for line in raw.splitlines() if '=' in line)
+    require(properties.get('FragmentPath') == str(SIGNER_UNIT) and properties.get('DropInPaths') == '',
+            'retained signer effective unit or drop-ins differ')
+    commands = re.findall(r'argv\[\]=([^;]*);', properties.get('ExecStart', ''))
+    require(len(commands) == 1 and shlex.split(commands[0]) == command,
+            'retained signer effective start arguments differ')
+    pid = properties.get('MainPID', '')
+    require(re.fullmatch('[1-9][0-9]{0,9}', pid), 'retained signer has no live PID')
+    return properties
+
+
+def confirmed_signer_runtime(source_revision):
+    from vrf_relay_profile import public_info
+
+    require(os.geteuid() == 0 and revision(source_revision), 'confirmed signer inspection requires a reviewed revision and root')
+    binary = SIGNER_CURRENT.parent/source_revision/'vrf-request-signer'
+    command = signer_command('http://127.0.0.1:8910')
+    properties = 'MainPID,InvocationID,ExecStart,FragmentPath,DropInPaths,ActiveState,SubState,DynamicUser,Restart,NRestarts'
+
+    def service():
+        raw = subprocess.check_output(['systemctl', 'show', '--property='+properties, SIGNER], text=True, timeout=5)
+        state = signer_service(raw, command)
+        require(state.get('ActiveState') == 'active' and state.get('SubState') == 'running'
+                and state.get('DynamicUser') == 'yes' and state.get('Restart') == 'no' and state.get('NRestarts') == '0'
+                and re.fullmatch('[0-9a-f]{32}', state.get('InvocationID', '')) and state['InvocationID'] != '0'*32,
+                'retained confirmed signer invocation is not independently ready')
+        return state
+
+    state = service()
+    pid = int(state['MainPID'])
+    process = PROC/str(pid)
+    installed = binary.lstat()
+    journal = ADMISSIONS.lstat()
+    require(stat.S_ISREG(installed.st_mode) and installed.st_uid == 0 and not installed.st_mode & 0o022
+            and stat.S_ISREG(journal.st_mode) and journal.st_uid > 0 and stat.S_IMODE(journal.st_mode) == 0o600,
+            'retained confirmed signer artifact or private journal ownership differs')
+
+    def check_process():
+        require(os.path.samestat((process/'exe').stat(), installed) and os.path.samestat(binary.lstat(), installed),
+                'running confirmed signer is not the installed pinned executable')
+        with (process/'cmdline').open('rb') as stream:
+            require(stream.read(4097) == b'\0'.join(map(os.fsencode, command))+b'\0',
+                    'running confirmed signer arguments differ')
+        with (process/'status').open() as stream:
+            uids = re.findall(r'^Uid:[ \t]+([0-9]+)[ \t]+([0-9]+)[ \t]+([0-9]+)[ \t]+([0-9]+)$', stream.read(16385), re.M)
+        require(uids == [(str(journal.st_uid),)*4] and ADMISSIONS.lstat().st_uid == journal.st_uid,
+                'running confirmed signer does not own its admissions journal')
+
+    check_process()
+    artifact_sha256 = file_hash(binary)
+    info = public_info()
+    check_process()
+    require(service() == state, 'confirmed signer changed during authenticated inspection')
+    return {'pid': pid, 'invocation_id': state['InvocationID'], 'uid': journal.st_uid,
+            'binary_sha256': artifact_sha256, 'info': info}
+
+
 def admit(upgrade,profile,previous,before,carried):
     from native_upgrade import service_spec
-    from vrf_relay_profile import JOURNAL, confirmed, configuration_hash, settled_projection
+    from vrf_relay_profile import JOURNAL, confirmed, configuration_hash, expected_signer, settled_projection, verify_signer_info
     mode = profile.get('confirmed_signer') if confirmed(profile) else None
+    signer_expectation = expected_signer(profile) if mode else None
     if mode:
         profile = settled_projection(profile)
     value=read_receipt(profile['retained_upgrade_receipt_sha256'])
@@ -573,14 +641,35 @@ def admit(upgrade,profile,previous,before,carried):
                     'retained VRF journal privilege boundary differs')
     target=upgrade.ops.execute(['readlink','-f',SIGNER_CURRENT]).strip()
     require(target==str(binary.parent),'retained signer artifact link differs')
-    raw=upgrade.ops.execute(['systemctl','show','--property=MainPID,ExecStart,FragmentPath,DropInPaths',SIGNER])
-    properties=dict(line.split('=',1) for line in raw.splitlines() if '=' in line)
-    commands=re.findall(r'argv\[\]=([^;]*);',properties.get('ExecStart',''))
-    expected_pid=mode['pid'] if mode else qualified_recovery_signer_pid(upgrade,value,profile,checked,carried)
-    expected_command=[str(SIGNER_CURRENT/'vrf-request-signer'),'--config',str(SIGNER_CONFIG)]
-    if mode: expected_command+=['--confirmed-er-rpc',worker['rpc_url']]
-    require(properties.get('MainPID')==str(expected_pid) and properties.get('FragmentPath')==str(SIGNER_UNIT)
-            and properties.get('DropInPaths')=='' and len(commands)==1
-            and shlex.split(commands[0])==expected_command,
-            'retained signer effective service differs')
+    raw = upgrade.ops.execute(['systemctl', 'show', '--property=MainPID,InvocationID,ExecStart,FragmentPath,DropInPaths', SIGNER])
+    properties = signer_service(raw, signer_command(worker['rpc_url'] if mode else None))
+    pid = int(properties['MainPID'])
+    if mode:
+        # The cutover PID proves a new handoff, not the lifetime of a qualified installation.
+        require(carried or pid == mode['pid'], 'new confirmed signer handoff PID differs')
+        runtime = json.loads(upgrade.ops.execute(['sudo', '-n', 'python3', '-B', Path(__file__).resolve(),
+                                                'confirmed-signer-runtime', mode['source_revision']], timeout=25))
+        invocation = properties.get('InvocationID', '')
+        require(isinstance(runtime, dict) and set(runtime) == {'pid', 'invocation_id', 'uid', 'binary_sha256', 'info'}
+                and re.fullmatch('[0-9a-f]{32}', invocation) and invocation != '0'*32
+                and type(runtime['pid']) is int and runtime['pid'] == pid and runtime['invocation_id'] == invocation
+                and type(runtime['uid']) is int and runtime['uid'] == observed[str(ADMISSIONS)]['uid']
+                and runtime['binary_sha256'] == installed['binary_sha256'],
+                'retained confirmed signer running artifact or invocation differs')
+        verify_signer_info(runtime['info'], worker['vrf_public_key'], *signer_expectation)
+        verified = (pid, invocation)
+        previous_runtime = getattr(upgrade, 'confirmed_signer_runtime', None)
+        require(previous_runtime is None or previous_runtime == verified, 'confirmed signer invocation changed during the Native upgrade')
+        upgrade.confirmed_signer_runtime = verified
+        if previous_runtime is None and pid != mode['pid']:
+            print('Reverified the retained confirmed signer after its process changed.')
+    else:
+        expected_pid = qualified_recovery_signer_pid(upgrade, value, profile, checked, carried)
+        require(pid == expected_pid, 'retained settled signer PID differs from qualified evidence')
     upgrade.program_floor=max(upgrade.program_floor,view['deployment_slot'])
+
+
+if __name__ == '__main__':
+    import sys
+    require(len(sys.argv) == 3 and sys.argv[1] == 'confirmed-signer-runtime', 'only read-only confirmed signer metadata is available')
+    print(json.dumps(confirmed_signer_runtime(sys.argv[2])))

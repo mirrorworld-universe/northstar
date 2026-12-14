@@ -203,9 +203,14 @@ must remain unchanged; fresh/recovery activation and missing journals are reject
 
 The runtime retains the original journal binding and accepts old policy receipts
 only for already journaled records. A retained receipt carries forward unchanged
-on later ordinary upgrades. Native install/start barriers recheck the signer and
-immutable artifacts; neither Native readiness nor the handoff receipt qualifies a
-fresh VRF callback. Further policy transitions require separate reconciliation.
+on later ordinary upgrades. A newly selected confirmed signer must match its
+reviewed cutover PID. Later upgrades carrying that exact confirmed profile can
+re-verify the same installation after a restart: systemd invocation, running ELF
+and arguments, private journal owner, and authenticated policy must agree. The
+observed invocation must stay the same from admission through activation. These
+checks do not restart the signer or change the receipt, journal, or policy.
+Neither Native readiness nor the handoff receipt qualifies a fresh VRF callback.
+Further policy transitions require separate reconciliation.
 
 ## Native L1 account indexes
 
