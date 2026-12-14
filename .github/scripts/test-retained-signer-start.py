@@ -18,7 +18,7 @@ class SignerStartTest(unittest.TestCase):
         self.signer = {'pid': 46, 'invocation_id': '3' * 32, 'mode': 'trusted_er_confirmed'}
         self.binding = {'session': 'session', 'context': 'c' * 64}
         self.mock(start, 'systemd_signer', side_effect=lambda: '\n'.join('='.join(item) for item in self.state.items()))
-        self.mock(start, 'startup_evidence', return_value={'observed': True, 'empty': True})
+        self.evidence = self.mock(start, 'startup_evidence', return_value={'observed': True, 'empty': True})
         self.mock(start, 'native_binding', return_value=(self.binding, self.profile, 1000, self.native))
         self.mock(start, 'installation', return_value=self.profile['confirmed_signer'])
         self.admissions = self.mock(start, 'journal', return_value=((1, 25), 'f' * 64))
@@ -63,11 +63,34 @@ class SignerStartTest(unittest.TestCase):
         self.active.assert_called_once()
         self.start.assert_not_called()
 
-    def test_failed_or_changed_unit_is_not_started(self):
+    def test_enabled_signer_exit_one_requires_a_new_exact_start_review(self):
+        clean_digest = self.run_controller()['signer_start_sha256']
+        self.state.update(ActiveState='failed', SubState='failed', Result='exit-code', ExecMainCode='1',
+                          ExecMainStatus='1', ExecMainExitTimestampMonotonic='6500', UnitFileState='enabled')
+        failed = self.run_controller()
+        self.assertEqual(failed['status'], 'reviewable_failed_signer')
+        self.start.assert_not_called()
+        with self.assertRaisesRegex(ValueError, 'stopped signer state changed'):
+            self.run_controller(clean_digest)
+        self.assertEqual(self.run_controller(failed['signer_start_sha256'])['status'], 'started_and_authenticated')
+        self.start.assert_called_once()
+
+    def test_a_known_startup_failure_is_not_retried(self):
+        self.state.update(ActiveState='failed', SubState='failed', Result='exit-code', ExecMainCode='1',
+                          ExecMainStatus='1', ExecMainExitTimestampMonotonic='6500', UnitFileState='enabled')
         digest = self.run_controller()['signer_start_sha256']
-        self.state.update(ActiveState='failed', SubState='failed', Result='exit-code')
+        self.evidence.return_value = {'observed': True, 'markers': ['permission_denied']}
         self.assertEqual(self.run_controller()['status'], 'stopped_not_startable')
-        with self.assertRaisesRegex(ValueError, 'cleanly stopped'):
+        with self.assertRaisesRegex(ValueError, 'signer stop evidence'):
+            self.run_controller(digest)
+        self.start.assert_not_called()
+
+    def test_other_failures_and_changed_unit_are_not_started(self):
+        digest = self.run_controller()['signer_start_sha256']
+        self.state.update(ActiveState='failed', SubState='failed', Result='exit-code', ExecMainCode='1',
+                          ExecMainStatus='203', ExecMainExitTimestampMonotonic='6500', UnitFileState='enabled')
+        self.assertEqual(self.run_controller()['status'], 'stopped_not_startable')
+        with self.assertRaisesRegex(ValueError, 'signer stop evidence'):
             self.run_controller(digest)
         self.state.update(ActiveState='inactive', SubState='dead', Result='success', DropInPaths='/changed.conf')
         with self.assertRaisesRegex(ValueError, 'drop-ins differ'):
